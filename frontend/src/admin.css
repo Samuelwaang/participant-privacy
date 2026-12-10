@@ -1,0 +1,90 @@
+.admin-page { max-width: 1000px; margin: 0 auto; padding: 36px 24px; }
+.admin-heading { display:flex; justify-content:space-between; align-items:center; gap:20px; }
+.admin-page h1 { font-size:2rem; }
+.admin-page h2 { font-size:1.2rem; }
+.admin-page section { border:1px solid #d5dce1; border-radius:10px; padding:24px; margin:24px 0; }
+.admin-page p, .admin-page dd, .admin-page li { line-height:1.6; }
+.admin-demo { background:#fff5d9; padding:12px 16px; border-radius:6px; color:#54400b; }
+.admin-budget { display:flex; flex-wrap:wrap; gap:48px; }
+.admin-budget strong { display:block; font-size:1.7rem; color:#163d48; }
+.admin-page label { display:block; margin:16px 0; }
+.admin-page input[type=number] { display:block; padding:10px; max-width:240px; margin-top:8px; }
+.admin-page .admin-confirm { display:flex; align-items:flex-start; gap:10px; max-width:650px; }
+.admin-confirm input { width:auto; margin-top:4px; }
+.admin-page dt { font-weight:600; margin-top:12px; }
+.admin-page dd { margin:4px 0 0; overflow-wrap:anywhere; }
+.admin-table { overflow-x:auto; }
+.admin-page table { border-collapse:collapse; width:100%; text-align:left; }
+.admin-page th, .admin-page td { padding:12px 8px; border-bottom:1px solid #d5dce1; }
+.admin-page button { cursor:pointer; padding:10px 16px; }
+.admin-page button:disabled { cursor:not-allowed; opacity:.55; }
+.admin-page [role=alert] { color:#9f2222; }
+.admin-page [role=status] { color:#18523b; }
+@media(max-width:600px) { .admin-page { padding:20px 14px; } .admin-page section { padding:16px; } .admin-budget { gap:20px; } }
+.admin-fields { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:0 24px; }
+.admin-page .measurement-editor input:not([type=checkbox]), .admin-page textarea { display:block; width:100%; max-width:100%; font:inherit; padding:10px; margin-top:8px; border:1px solid #b8cbbd; border-radius:6px; }
+.admin-page textarea { resize:vertical; }
+.admin-actions { display:flex; flex-wrap:wrap; gap:12px; margin-top:16px; }
+.admin-page .release-review { border:2px solid #436e57; background:#f0f6ef; }
+.admin-page time { font-size:12px; color:#526a5f; }
+.admin-page details { margin-top:12px; }
+.admin-page summary { cursor:pointer; }
+.saved-settings { overflow-wrap:anywhere; min-width:180px; font-size:12px; }
+@media(max-width:600px) { .admin-fields { grid-template-columns:1fr; } }
+.account-manager { margin-top:24px; }
+.account-manager input:not([type=checkbox]) { display:block; width:100%; padding:10px; margin-top:8px; border:1px solid #b8cbbd; border-radius:6px; font:inherit; }
+.account-manager .account-create { padding:20px 0; border-bottom:1px solid #d5dce1; }
+.account-manager .issued-password { padding:20px; background:#f0f6ef; border:2px solid #436e57; border-radius:10px; }
+.account-manager .account-search { display:flex; gap:12px; flex-wrap:wrap; align-items:end; margin:20px 0; }
+.account-manager .account-search label { margin:0; flex:1; min-width:180px; }
+.account-manager .admin-actions { align-items:center; }
+.account-manager td { vertical-align:top; }
+.participant-accounts .admin-heading { flex-wrap:wrap; }
+
+.admin-page select { display:block; width:100%; padding:12px; margin-top:8px; border:1px solid #b8cbbd; border-radius:6px; font:inherit; background:white; }
+.workflow-steps { display:flex; flex-wrap:wrap; gap:12px; list-style:none; padding:0; margin:24px 0; }
+.workflow-steps li { display:flex; gap:8px; align-items:center; color:#60766b; padding:8px 12px; background:#eef2ed; border-radius:8px; }
+.workflow-steps li.reached { background:#dbeadd; color:#214d3a; }
+.workflow-steps li[aria-current=step] { outline:2px solid #436e57; }
+.workflow-steps span { font-weight:700; }
+.measurement-management, .workflow-review { margin:24px 0; padding:24px; border:1px solid #cbd8cd; border-radius:10px; }
+.measurement-management header { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; }
+.measurement-management header span { font-size:12px; color:#5d7568; }
+.workflow-section p { margin:10px 0; }
+.workflow-review { background:#f0f6ef; border:2px solid #436e57; }
+.workflow-review > button { margin:12px 12px 0 0; }
+.workflow-error { padding:12px; background:#fff1df; border-radius:8px; color:#70431f; }
+.review-item { padding:12px 0; border-bottom:1px solid #d5dfd2; }
+
+/* One release card, with only the active step displayed. */
+.workflow-wizard .workflow-steps { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:8px; }
+.workflow-wizard .workflow-steps li { display:block; padding:0; background:transparent; }
+.workflow-wizard .workflow-steps button { width:100%; min-height:52px; display:flex; align-items:center; justify-content:center; gap:8px; padding:10px; }
+.workflow-wizard .workflow-steps button[aria-current=step] { background:#214d3a; color:white; outline:2px solid #436e57; outline-offset:2px; }
+.workflow-wizard .workflow-steps button:focus-visible { outline:3px solid #9a681c; outline-offset:3px; }
+.workflow-step-count { color:#5d7568; font-size:13px; }
+.workflow-wizard .workflow-review { border:0; background:transparent; padding:8px 0; }
+.workflow-navigation { display:flex; align-items:center; justify-content:space-between; gap:16px; border-top:1px solid #cbd8cd; padding-top:20px; margin-top:24px; }
+.workflow-navigation span { color:#5d7568; text-align:center; font-size:13px; }
+@media(max-width:640px) { .workflow-wizard .workflow-steps { grid-template-columns:repeat(2,minmax(0,1fr)); } .workflow-navigation span { display:none; } }
+
+/* Mark an available action that must complete before advancing. */
+.workflow-wizard button.action-needed:not(:disabled) {
+  border:2px solid #9a681c;
+  outline:2px solid #e7bc70;
+  outline-offset:3px;
+  box-shadow:0 0 0 5px #fff3d9;
+}
+.workflow-wizard button.action-needed:not(:disabled)::after {
+  content:"";
+  display:inline-block;
+  width:8px;
+  height:8px;
+  margin-left:10px;
+  border-radius:50%;
+  background:#e7bc70;
+  border:1px solid #70431f;
+}
+.workflow-wizard button.action-needed:focus-visible { outline:3px solid #214d3a; }
+
+.admin-page [hidden] { display: none !important; }

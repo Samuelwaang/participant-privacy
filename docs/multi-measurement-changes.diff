@@ -1,0 +1,1192 @@
+--- before/src/main/java/com/example/participant_privacy/admin/AdminController.java
++++ after/src/main/java/com/example/participant_privacy/admin/AdminController.java
+@@ -48,13 +48,16 @@
+     }
+     @PostMapping("/snapshots/validate")
+     public com.example.participant_privacy.source.SnapshotSelectionService.Validation validateSnapshot(@AuthenticationPrincipal AccountPrincipal principal,@RequestBody SnapshotRequest body) {
+-        accounts.administratorName(principal); return selection.validate(body.id());
++        accounts.administratorName(principal); return selection.validate(body.id(),body.measurement()==null?measurementSettings.defaultId():body.measurement());
+     }
+     @PostMapping("/snapshots/select")
+     public com.example.participant_privacy.source.SnapshotSelectionService.Validation selectSnapshot(@AuthenticationPrincipal AccountPrincipal principal,@RequestBody SnapshotRequest body) {
+-        return selection.select(body.id(),body.expectedVersion(),accounts.administratorName(principal));
++        String actor=accounts.administratorName(principal);
++        String measurement=body.measurement()==null?measurementSettings.defaultId():body.measurement();
++        measurementSettings.current(measurement);
++        return selection.select(body.id(),body.expectedVersion(),actor,measurement);
+     }
+-    public record SnapshotRequest(String id,String expectedVersion) {}
++    public record SnapshotRequest(String id,String expectedVersion,String measurement) {}
+     public record Published(Long releaseId,String datasetVersion,java.time.Instant publishedAt) {}
+     @GetMapping("/diagnostics")
+     public ReleaseDiagnostics.Report diagnostics(@AuthenticationPrincipal AccountPrincipal principal) {
+--- before/src/main/java/com/example/participant_privacy/admin/MeasurementWorkflowController.java
++++ after/src/main/java/com/example/participant_privacy/admin/MeasurementWorkflowController.java
+@@ -0,0 +1,60 @@
++package com.example.participant_privacy.admin;
++
++import com.example.participant_privacy.auth.*;
++import com.example.participant_privacy.release.*;
++import com.example.participant_privacy.source.*;
++import java.util.*;
++import org.springframework.context.annotation.Profile;
++import org.springframework.http.ResponseEntity;
++import org.springframework.security.core.annotation.AuthenticationPrincipal;
++import org.springframework.web.bind.annotation.*;
++
++@RestController @Profile("source-demo") @RequestMapping("/api/admin")
++public class MeasurementWorkflowController {
++    private final AccountService accounts;
++    private final MeasurementSettings settings;
++    private final SnapshotSelectionService selection;
++    private final PopulationSource source;
++    private final PrivacyReleaseRepository releases;
++    private final ReleaseWorkflowService workflow;
++    public MeasurementWorkflowController(AccountService accounts,MeasurementSettings settings,SnapshotSelectionService selection,
++            PopulationSource source,PrivacyReleaseRepository releases,ReleaseWorkflowService workflow) {
++        this.accounts=accounts;this.settings=settings;this.selection=selection;this.source=source;this.releases=releases;this.workflow=workflow;
++    }
++    @GetMapping("/measurements")
++    public Catalog catalog(@AuthenticationPrincipal AccountPrincipal principal) {
++        accounts.administratorName(principal);
++        var rows=settings.all().stream().map(d->new Configured(d,d.signature(),settings.visible(d.id()),selection.selectedVersion(d.id()),
++                releases.findFirstBySummaryMeasurementAndPublishedAtIsNotNullOrderByPublishedAtDescSummaryIdDesc(d.id())
++                        .map(r->new Published(r.getSummaryId(),r.getDatasetVersion())).orElse(null))).toList();
++        return new Catalog(rows,source.snapshots());
++    }
++    @PostMapping("/measurements/visibility")
++    public void visibility(@AuthenticationPrincipal AccountPrincipal principal,@RequestBody Visibility body) {
++        accounts.administratorName(principal);settings.setVisible(body.measurement(),body.visible(),body.expectedSignature());
++    }
++    @PostMapping("/workflow/review")
++    public ReleaseWorkflowService.Plan review(@AuthenticationPrincipal AccountPrincipal principal,@RequestBody Review body) {
++        return workflow.review(accounts.administratorName(principal),body.measurements());
++    }
++    @PostMapping("/workflow/generate")
++    public ReleaseWorkflowService.Result generate(@AuthenticationPrincipal AccountPrincipal principal,@RequestBody Token body) {
++        return workflow.generate(accounts.administratorName(principal),body.token());
++    }
++    @PostMapping("/workflow/publish")
++    public ReleaseWorkflowService.Result publish(@AuthenticationPrincipal AccountPrincipal principal,@RequestBody Token body) {
++        return workflow.publish(accounts.administratorName(principal),body.token());
++    }
++    @ExceptionHandler(IllegalArgumentException.class)
++    public ResponseEntity<Map<String,String>> invalid(IllegalArgumentException ex) { return ResponseEntity.badRequest().body(Map.of("message",ex.getMessage())); }
++    @ExceptionHandler(IllegalStateException.class)
++    public ResponseEntity<Map<String,String>> conflict(IllegalStateException ex) { return ResponseEntity.status(409).body(Map.of("message",ex.getMessage())); }
++    @ExceptionHandler({org.springframework.dao.DataIntegrityViolationException.class,org.springframework.dao.OptimisticLockingFailureException.class})
++    public ResponseEntity<Map<String,String>> stale() { return ResponseEntity.status(409).body(Map.of("message","An overlapping change occurred. Refresh and review again.")); }
++    public record Published(Long releaseId,String datasetVersion) {}
++    public record Configured(MeasurementDefinition measurement,String signature,boolean visible,String selectedVersion,Published published) {}
++    public record Catalog(List<Configured> configured,List<PopulationSource.SnapshotInfo> snapshots) {}
++    public record Visibility(String measurement,boolean visible,String expectedSignature) {}
++    public record Review(List<String> measurements) {}
++    public record Token(String token) {}
++}
+--- before/src/main/java/com/example/participant_privacy/auth/AccountService.java
++++ after/src/main/java/com/example/participant_privacy/auth/AccountService.java
+@@ -40,7 +40,7 @@
+             throw new IllegalArgumentException("Username must have 3-64 letters, numbers, dots, underscores or hyphens.");
+         }
+         validatePassword(temporaryPassword);
+-        source.load().scoreFor(participantId); // Validate the administrator's mapping against the source.
++        if(!source.participantExists(participantId)) throw new IllegalStateException("Participant ID is missing from the source registry.");
+         if (accounts.findByUsername(username).isPresent() || accounts.existsByParticipantId(participantId)) {
+             throw new IllegalArgumentException("An account already exists for this username or participant.");
+         }
+--- before/src/main/java/com/example/participant_privacy/comparison/ComparisonController.java
++++ after/src/main/java/com/example/participant_privacy/comparison/ComparisonController.java
+@@ -18,15 +18,17 @@
+ public class ComparisonController {
+     private final PopulationSummaryService summaries;
+     private final AccountService accounts;
++    private final com.example.participant_privacy.release.MeasurementSettings settings;
++    private final com.example.participant_privacy.release.PrivacyReleaseRepository releases;
+ 
+-    public ComparisonController(PopulationSummaryService summaries, AccountService accounts) {
++    public ComparisonController(PopulationSummaryService summaries, AccountService accounts, com.example.participant_privacy.release.MeasurementSettings settings, com.example.participant_privacy.release.PrivacyReleaseRepository releases) {
+         this.summaries = summaries;
+-        this.accounts = accounts;
++        this.accounts = accounts;this.settings=settings;this.releases=releases;
+     }
+ 
+     @GetMapping("/api/comparison/me")
+-    public ResponseEntity<ComparisonResponse> comparison(@AuthenticationPrincipal AccountPrincipal principal) {
+-        var comparison = summaries.readComparison(accounts.participantId(principal));
++    public ResponseEntity<ComparisonResponse> comparison(@AuthenticationPrincipal AccountPrincipal principal, @org.springframework.web.bind.annotation.RequestParam(required=false) String measurement) {
++        var comparison = summaries.readComparison(accounts.participantId(principal),measurement==null?settings.defaultId():measurement);
+         PopulationSummaryEntity summary = comparison.summary();
+         double participantScore = comparison.participantScore();
+         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(
+@@ -38,6 +40,17 @@
+                         comparison.units(), comparison.measurementLabel()));
+     }
+ 
++    @GetMapping("/api/comparison/measurements")
++    public ResponseEntity<java.util.List<MeasurementChoice>> measurements(@AuthenticationPrincipal AccountPrincipal principal) {
++        accounts.participantId(principal);
++        var choices=settings.all().stream().filter(d->settings.visible(d.id())).map(d->{
++            var published=releases.findFirstBySummaryMeasurementAndPublishedAtIsNotNullOrderByPublishedAtDescSummaryIdDesc(d.id());
++            return new MeasurementChoice(d.id(),published.map(r->r.getLabel()).orElse(d.label()),published.isPresent());
++        }).toList();
++        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(choices);
++    }
++    public record MeasurementChoice(String id,String label,boolean published) {}
++
+     public record ComparisonResponse(boolean simulated, String participantLabel,
+             double participantScore, double protectedPopulationMean, double difference,
+             Long summaryId, String datasetVersion, Instant createdAt,
+--- before/src/main/java/com/example/participant_privacy/config/SecurityConfig.java
++++ after/src/main/java/com/example/participant_privacy/config/SecurityConfig.java
+@@ -25,7 +25,7 @@
+                         .requestMatchers(HttpMethod.POST, "/api/auth/login").permitAll()
+                         .requestMatchers(HttpMethod.GET, "/api/auth/me").authenticated()
+                         .requestMatchers(HttpMethod.POST, "/api/auth/password").authenticated()
+-                        .requestMatchers(HttpMethod.GET, "/api/comparison/me").hasAuthority("PARTICIPANT")
++                        .requestMatchers(HttpMethod.GET, "/api/comparison/me", "/api/comparison/measurements").hasAuthority("PARTICIPANT")
+                         .requestMatchers("/api/admin/**").hasAuthority("ADMIN")
+                         .anyRequest().denyAll())
+                 .formLogin(form -> form.loginProcessingUrl("/api/auth/login")
+--- before/src/main/java/com/example/participant_privacy/privacy/PopulationSummaryService.java
++++ after/src/main/java/com/example/participant_privacy/privacy/PopulationSummaryService.java
+@@ -19,22 +19,26 @@
+     private final PopulationSource source;
+     private final PopulationHistogramRepository histograms;
+     private final PrivacyReleaseRepository releases;
+-    private final com.example.participant_privacy.release.MeasurementDefinition definition;
++    private final com.example.participant_privacy.release.MeasurementSettings settings;
+ 
+     public PopulationSummaryService(PopulationSummaryRepository repository, PopulationSource source,
+-            PopulationHistogramRepository histograms, PrivacyReleaseRepository releases, com.example.participant_privacy.release.MeasurementDefinition definition) {
+-        this.repository = repository; this.source = source; this.histograms = histograms; this.releases = releases; this.definition=definition;
++            PopulationHistogramRepository histograms, PrivacyReleaseRepository releases, com.example.participant_privacy.release.MeasurementSettings settings) {
++        this.repository = repository; this.source = source; this.histograms = histograms; this.releases = releases; this.settings=settings;
+     }
+     @Transactional(readOnly = true)
+     public PopulationSummaryEntity readSummary() {
+-        var summary=publishedSummary();
++        var summary=publishedSummary(settings.defaultId());
+         ReleaseService.verifySnapshot(summary,publishedSource(summary.getDatasetVersion()));
+         return summary;
+     }
+ 
+     @Transactional(readOnly = true)
+-    public SavedComparison readComparison(String participantId) {
+-        PopulationSummaryEntity summary = publishedSummary();
++    public SavedComparison readComparison(String participantId) { return readComparison(participantId,settings.defaultId()); }
++    @Transactional(readOnly=true)
++    public SavedComparison readComparison(String participantId,String measurement) {
++        try { if(!settings.visible(measurement)) throw new ResponseStatusException(HttpStatus.NOT_FOUND,"Measurement is not available."); }
++        catch(IllegalArgumentException ex) { throw new ResponseStatusException(HttpStatus.NOT_FOUND,"Measurement is not available."); }
++        PopulationSummaryEntity summary = publishedSummary(measurement);
+         PopulationSnapshot snapshot = publishedSource(summary.getDatasetVersion());
+         ReleaseService.verifySnapshot(summary,snapshot);
+         PrivacyRelease release = releases.findById(summary.getId()).orElseThrow();
+@@ -50,8 +54,8 @@
+         try { return source.loadVersion(version); }
+         catch(IllegalStateException | IllegalArgumentException ex) { throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,"Published source snapshot is unavailable."); }
+     }
+-    private PopulationSummaryEntity publishedSummary() {
+-        var release=releases.findFirstBySummaryMeasurementAndPublishedAtIsNotNullOrderByPublishedAtDescSummaryIdDesc(definition.id())
++    private PopulationSummaryEntity publishedSummary(String measurement) {
++        var release=releases.findFirstBySummaryMeasurementAndPublishedAtIsNotNullOrderByPublishedAtDescSummaryIdDesc(measurement)
+                 .orElseThrow(()->new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,"No published comparison yet."));
+         return repository.findById(release.getSummaryId())
+                 .orElseThrow(()->new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,"Published comparison unavailable."));
+--- before/src/main/java/com/example/participant_privacy/release/MeasurementRevisionRepository.java
++++ after/src/main/java/com/example/participant_privacy/release/MeasurementRevisionRepository.java
+@@ -2,5 +2,7 @@
+ import java.util.Optional;
+ import org.springframework.data.jpa.repository.JpaRepository;
+ public interface MeasurementRevisionRepository extends JpaRepository<MeasurementRevision,Long> {
++    @org.springframework.data.jpa.repository.Query("select distinct r.measurement from MeasurementRevision r order by r.measurement")
++    java.util.List<String> measurementIds();
+     Optional<MeasurementRevision> findFirstByMeasurementOrderByIdDesc(String measurement);
+ }
+--- before/src/main/java/com/example/participant_privacy/release/MeasurementSettings.java
++++ after/src/main/java/com/example/participant_privacy/release/MeasurementSettings.java
+@@ -1,30 +1,53 @@
+ package com.example.participant_privacy.release;
+ 
++import com.example.participant_privacy.source.PopulationSource;
++import java.util.*;
+ import org.springframework.stereotype.Service;
+ import org.springframework.context.annotation.Profile;
+ import org.springframework.transaction.annotation.Transactional;
+ 
+-@Service
+-@Profile("source-demo")
++@Service @Profile("source-demo")
+ public class MeasurementSettings {
+     private final MeasurementDefinition defaults;
+     private final MeasurementRevisionRepository revisions;
+     private final PrivacyBudgetRepository budgets;
+-    public MeasurementSettings(MeasurementDefinition defaults,MeasurementRevisionRepository revisions,PrivacyBudgetRepository budgets) {
+-        this.defaults=defaults;this.revisions=revisions;this.budgets=budgets;
++    private final MeasurementVisibilityRepository visibility;
++    private final PopulationSource source;
++    public MeasurementSettings(MeasurementDefinition defaults,MeasurementRevisionRepository revisions,PrivacyBudgetRepository budgets,
++            MeasurementVisibilityRepository visibility,PopulationSource source) {
++        this.defaults=defaults;this.revisions=revisions;this.budgets=budgets;this.visibility=visibility;this.source=source;
+     }
+-    @Transactional(readOnly=true)
+-    public MeasurementDefinition current() {
+-        return revisions.findFirstByMeasurementOrderByIdDesc(defaults.id()).map(MeasurementRevision::definition).orElse(defaults);
++    public String defaultId() { return defaults.id(); }
++    @Transactional(readOnly=true) public MeasurementDefinition current() { return current(defaults.id()); }
++    @Transactional(readOnly=true) public MeasurementDefinition current(String id) {
++        return revisions.findFirstByMeasurementOrderByIdDesc(id).map(MeasurementRevision::definition)
++                .orElseGet(()-> { if(defaults.id().equals(id)) return defaults;
++                    throw new IllegalArgumentException("Configure this measurement before using it."); });
+     }
+-    @Transactional
+-    public MeasurementDefinition save(String actor,String expectedSignature,MeasurementDefinition next) {
+-        // Share generation's budget lock: a release uses one whole revision, never mixed settings.
+-        budgets.lockBudget().orElseThrow(()->new IllegalStateException("Initialize the policy before editing settings."));
+-        if(expectedSignature==null || !current().signature().equals(expectedSignature))
+-            throw new IllegalStateException("Settings changed. Refresh before saving your edits.");
+-        if(next==null || !defaults.id().equals(next.id())) throw new IllegalArgumentException("The source measurement ID cannot be changed here.");
+-        if(!current().signature().equals(next.signature())) revisions.saveAndFlush(new MeasurementRevision(next,actor));
++    @Transactional(readOnly=true) public List<MeasurementDefinition> all() {
++        var ids=new TreeSet<>(revisions.measurementIds());ids.add(defaults.id());
++        return ids.stream().map(this::current).toList();
++    }
++    @Transactional(readOnly=true) public boolean visible(String id) {
++        current(id);
++        return visibility.findById(id).map(MeasurementVisibility::isVisible).orElse(defaults.id().equals(id));
++    }
++    @Transactional public void setVisible(String id,boolean value,String expectedSignature) {
++        lock();
++        if(!current(id).signature().equals(expectedSignature)) throw new IllegalStateException("Settings changed. Refresh before changing visibility.");
++        var row=visibility.findById(id).orElseGet(()->new MeasurementVisibility(id,value));row.setVisible(value);visibility.save(row);
++    }
++    @Transactional public MeasurementDefinition save(String actor,String expectedSignature,MeasurementDefinition next) {
++        lock();
++        if(next==null) throw new IllegalArgumentException("A measurement definition is required.");
++        var existing=revisions.findFirstByMeasurementOrderByIdDesc(next.id());
++        boolean configured=existing.isPresent() || defaults.id().equals(next.id());
++        if(!configured && source.snapshots().stream().noneMatch(s -> s.synthetic() && s.measurement().equals(next.id())))
++            throw new IllegalArgumentException("Choose an available synthetic source measurement.");
++        String prior=configured?current(next.id()).signature():"";
++        if(expectedSignature==null || !prior.equals(expectedSignature)) throw new IllegalStateException("Settings changed. Refresh before saving your edits.");
++        if(!prior.equals(next.signature())) revisions.saveAndFlush(new MeasurementRevision(next,actor));
+         return next;
+     }
++    private void lock() { budgets.lockBudget().orElseThrow(()->new IllegalStateException("Initialize the policy before editing settings.")); }
+ }
+--- before/src/main/java/com/example/participant_privacy/release/MeasurementVisibility.java
++++ after/src/main/java/com/example/participant_privacy/release/MeasurementVisibility.java
+@@ -0,0 +1,12 @@
++package com.example.participant_privacy.release;
++import jakarta.persistence.*;
++@Entity @Table(name="measurement_visibility")
++public class MeasurementVisibility {
++    @Id @Column(length=64) private String measurement;
++    @Column(nullable=false) private boolean visible;
++    @Version private long version;
++    protected MeasurementVisibility() {}
++    public MeasurementVisibility(String measurement,boolean visible) { this.measurement=measurement;this.visible=visible; }
++    public boolean isVisible() { return visible; }
++    public void setVisible(boolean visible) { this.visible=visible; }
++}
+--- before/src/main/java/com/example/participant_privacy/release/MeasurementVisibilityRepository.java
++++ after/src/main/java/com/example/participant_privacy/release/MeasurementVisibilityRepository.java
+@@ -0,0 +1,3 @@
++package com.example.participant_privacy.release;
++import org.springframework.data.jpa.repository.JpaRepository;
++public interface MeasurementVisibilityRepository extends JpaRepository<MeasurementVisibility,String> {}
+--- before/src/main/java/com/example/participant_privacy/release/ReleaseReview.java
++++ after/src/main/java/com/example/participant_privacy/release/ReleaseReview.java
+@@ -0,0 +1,34 @@
++package com.example.participant_privacy.release;
++
++import jakarta.persistence.*;
++import java.time.Instant;
++import java.util.*;
++
++/** Durable review token: retries attach to the same generated releases. No raw scores are stored. */
++@Entity @Table(name="release_review")
++public class ReleaseReview {
++    @Id @Column(length=36) String id;
++    @Column(nullable=false,length=120) String actor;
++    @Column(nullable=false) Instant expiresAt;
++    @Column(nullable=false) boolean generated;
++    @Column(nullable=false) boolean published;
++    @Version long version;
++    @ElementCollection(fetch=FetchType.EAGER)
++    @CollectionTable(name="release_review_item",joinColumns=@JoinColumn(name="review_id"))
++    @OrderColumn(name="item_order")
++    List<Item> items=new ArrayList<>();
++    protected ReleaseReview() {}
++    ReleaseReview(String actor) { id=UUID.randomUUID().toString();this.actor=actor;expiresAt=Instant.now().plusSeconds(1800); }
++    @Embeddable
++    public static class Item {
++        @Column(nullable=false,length=64) String measurement;
++        @Column(nullable=false,length=255) String datasetVersion;
++        @Column(nullable=false,length=4000) String definition;
++        @Column(nullable=false,length=64) String fingerprint;
++        Long releaseId;
++        protected Item() {}
++        Item(String measurement,String datasetVersion,String definition,String fingerprint) {
++            this.measurement=measurement;this.datasetVersion=datasetVersion;this.definition=definition;this.fingerprint=fingerprint;
++        }
++    }
++}
+--- before/src/main/java/com/example/participant_privacy/release/ReleaseReviewRepository.java
++++ after/src/main/java/com/example/participant_privacy/release/ReleaseReviewRepository.java
+@@ -0,0 +1,3 @@
++package com.example.participant_privacy.release;
++import org.springframework.data.jpa.repository.JpaRepository;
++public interface ReleaseReviewRepository extends JpaRepository<ReleaseReview,String> {}
+--- before/src/main/java/com/example/participant_privacy/release/ReleaseService.java
++++ after/src/main/java/com/example/participant_privacy/release/ReleaseService.java
+@@ -56,12 +56,21 @@
+ 
+     @Transactional
+     public Long generate(String actor, String expectedVersion, String expectedDefinition) {
++        return generateFor(measurementSettings.defaultId(),actor,expectedVersion,expectedDefinition);
++    }
++    @Transactional
++    public Long generateFor(String measurement,String actor,String expectedVersion,String expectedDefinition) {
++        return generateFor(measurement,actor,expectedVersion,expectedDefinition,null);
++    }
++    @Transactional
++    public Long generateFor(String measurement,String actor,String expectedVersion,String expectedDefinition,String expectedFingerprint) {
+         actor(actor);
+         PrivacyBudget budget = lock();
+-        MeasurementDefinition definition = measurementSettings.current();
++        MeasurementDefinition definition = measurementSettings.current(measurement);
+         assertAccounted();
+-        PopulationSnapshot snapshot = source.load();
+-        if ((expectedVersion != null && !expectedVersion.equals(snapshot.version()))
++        PopulationSnapshot snapshot = loadMeasurement(measurement);
++        if ((expectedFingerprint != null && !expectedFingerprint.equals(snapshot.fingerprint()))
++                || (expectedVersion != null && !expectedVersion.equals(snapshot.version()))
+                 || (expectedDefinition != null && !expectedDefinition.equals(definition.signature())))
+             throw new IllegalStateException("Release configuration changed. Refresh and review before generating.");
+         if (!definition.id().equals(snapshot.measurement())) throw new IllegalStateException("Measurement does not match configuration.");
+@@ -93,7 +102,7 @@
+         PrivacyRelease release = releases.findById(summaryId).orElseThrow(() -> new IllegalStateException("Unknown release."));
+         PopulationSummaryEntity summary = summaries.findById(summaryId).orElseThrow();
+         if (!histograms.existsById(summaryId)) throw new IllegalStateException("No saved histogram; cannot publish a comparison.");
+-        PopulationSnapshot snapshot = source.load();
++        PopulationSnapshot snapshot = loadMeasurement(summary.getMeasurement());
+         if (!summary.getMeasurement().equals(snapshot.measurement()) || !summary.getDatasetVersion().equals(snapshot.version())) {
+             throw new IllegalStateException("Select this release's source snapshot before publishing.");
+         }
+@@ -129,6 +138,10 @@
+         return statusOf(budgets.findById(1L).orElseThrow(() -> new IllegalStateException("Initialise the demo policy first.")));
+     }
+ 
++    public PopulationSnapshot loadMeasurement(String measurement) {
++        return measurementSettings.defaultId().equals(measurement)?source.load():source.loadMeasurement(measurement);
++    }
++    @Transactional public PrivacyBudget lockForWorkflow() { var budget=lock();assertAccounted();return budget; }
+     private PrivacyBudget lock() {
+         PrivacyBudget budget = budgets.lockBudget().orElseThrow(() -> new IllegalStateException("Initialise the demo policy first."));
+         BigDecimal recorded = releases.findAll().stream().map(PrivacyRelease::getCost)
+--- before/src/main/java/com/example/participant_privacy/release/ReleaseWorkflowService.java
++++ after/src/main/java/com/example/participant_privacy/release/ReleaseWorkflowService.java
+@@ -0,0 +1,102 @@
++package com.example.participant_privacy.release;
++
++import com.example.participant_privacy.privacy.*;
++import java.math.BigDecimal;
++import java.time.Instant;
++import java.util.*;
++import org.springframework.context.annotation.Profile;
++import org.springframework.stereotype.Service;
++import org.springframework.transaction.annotation.Transactional;
++
++@Service @Profile("source-demo")
++public class ReleaseWorkflowService {
++    private final ReleaseService releases;
++    private final MeasurementSettings settings;
++    private final ReleaseReviewRepository reviews;
++    private final PopulationSummaryRepository summaries;
++    private final PrivacyReleaseRepository ledger;
++    private final PopulationHistogramRepository histograms;
++    public ReleaseWorkflowService(ReleaseService releases,MeasurementSettings settings,ReleaseReviewRepository reviews,
++            PopulationSummaryRepository summaries,PrivacyReleaseRepository ledger,PopulationHistogramRepository histograms) {
++        this.releases=releases;this.settings=settings;this.reviews=reviews;this.summaries=summaries;this.ledger=ledger;this.histograms=histograms;
++    }
++    @Transactional
++    public Plan review(String actor,List<String> measurements) {
++        if(measurements==null || measurements.isEmpty() || measurements.size()>20 || new HashSet<>(measurements).size()!=measurements.size()
++                || measurements.stream().anyMatch(id->id==null || id.isBlank()))
++            throw new IllegalArgumentException("Choose between 1 and 20 distinct configured measurements.");
++        var budget=releases.lockForWorkflow();
++        var review=new ReleaseReview(actor);
++        var rows=new ArrayList<PlanItem>();
++        BigDecimal total=BigDecimal.ZERO;
++        for(String id:measurements) {
++            var definition=settings.current(id);
++            var snapshot=releases.loadMeasurement(id);
++            if(!id.equals(snapshot.measurement())) throw new IllegalStateException("Source measurement mismatch. Select the correct snapshot.");
++            var existing=summaries.findByMeasurementAndDatasetVersion(id,snapshot.version());
++            BigDecimal cost=definition.cost();String state="NEW"; Long existingId=null; String frozenDefinition=definition.signature();
++            if(existing.isPresent()) {
++                ReleaseService.verifySnapshot(existing.get(),snapshot);
++                var saved=ledger.findById(existing.get().getId()).orElseThrow(()->new IllegalStateException("Record legacy releases before reviewing."));
++                var histogram=histograms.findById(existing.get().getId()).orElseThrow(()->new IllegalStateException("A saved histogram is missing. Restore the release before continuing."));
++                definition=new MeasurementDefinition(id,saved.getLabel(),saved.getUnits(),existing.get().getLowerBound(),existing.get().getUpperBound(),
++                        histogram.histogram().boundaries(),BigDecimal.valueOf(existing.get().getEpsilon()),BigDecimal.valueOf(histogram.getEpsilon()));
++                existingId=existing.get().getId();frozenDefinition=saved.getDefinition();
++                cost=BigDecimal.ZERO;state=saved.isPublished()?"PUBLISHED":"DRAFT";
++            }
++            var item=new ReleaseReview.Item(id,snapshot.version(),frozenDefinition,snapshot.fingerprint());item.releaseId=existingId;
++            review.items.add(item);
++            rows.add(new PlanItem(definition,snapshot.version(),snapshot.values().size(),cost,state));total=total.add(cost);
++        }
++        BigDecimal remaining=budget.getTotalEpsilon().subtract(budget.getSpentEpsilon());
++        if(total.compareTo(remaining)>0) throw new IllegalStateException("Insufficient budget: this review needs "+total+" epsilon; "+remaining+" remains. Choose fewer measurements or review future-release settings. Do not reset spending.");
++        reviews.save(review);
++        return new Plan(review.id,review.expiresAt,List.copyOf(rows),total,remaining,remaining.subtract(total));
++    }
++    @Transactional
++    public Result generate(String actor,String token) {
++        var budget=releases.lockForWorkflow();
++        var review=owned(actor,token);
++        if(review.generated) return result(review);
++        if(!review.expiresAt.isAfter(Instant.now())) throw new IllegalStateException("This review expired. Validate and review again.");
++        // Validate every item before any sampling. Outer transaction makes all writes/charges atomic.
++        for(var item:review.items) {
++            var snapshot=releases.loadMeasurement(item.measurement);
++            if(!item.datasetVersion.equals(snapshot.version()) || !item.fingerprint.equals(snapshot.fingerprint())
++                    || (item.releaseId==null && !item.definition.equals(settings.current(item.measurement).signature())))
++                throw new IllegalStateException("Source data or settings changed. Return to validation and review again.");
++            if(item.releaseId!=null) {
++                var saved=ledger.findById(item.releaseId).orElseThrow(()->new IllegalStateException("A reviewed release is missing. Restore it before continuing."));
++                if(!saved.getDefinition().equals(item.definition) || !histograms.existsById(item.releaseId))
++                    throw new IllegalStateException("A reviewed release changed. Restore it before continuing.");
++            }
++        }
++        BigDecimal additional=review.items.stream().filter(i->summaries.findByMeasurementAndDatasetVersion(i.measurement,i.datasetVersion).isEmpty())
++                .map(i->settings.current(i.measurement).cost()).reduce(BigDecimal.ZERO,BigDecimal::add);
++        if(additional.compareTo(budget.getTotalEpsilon().subtract(budget.getSpentEpsilon()))>0)
++            throw new IllegalStateException("Budget availability changed. Return to validation and review again.");
++        for(var item:review.items) if(item.releaseId==null) item.releaseId=releases.generateFor(item.measurement,actor,item.datasetVersion,item.definition,item.fingerprint);
++        review.generated=true;
++        return result(review);
++    }
++    @Transactional
++    public Result publish(String actor,String token) {
++        releases.lockForWorkflow();
++        var review=owned(actor,token);
++        if(!review.generated) throw new IllegalStateException("Generate this reviewed draft before publishing.");
++        if(review.published) return result(review);
++        for(var item:review.items) releases.publish(item.releaseId,actor);
++        review.published=true;
++        return result(review);
++    }
++    private ReleaseReview owned(String actor,String token) {
++        if(token==null) throw new IllegalArgumentException("A review token is required.");
++        var review=reviews.findById(token).orElseThrow(()->new IllegalStateException("Review not found. Validate and review again."));
++        if(!review.actor.equals(actor)) throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.FORBIDDEN);
++        return review;
++    }
++    private Result result(ReleaseReview review) { return new Result(review.id,review.published?"PUBLISHED":"DRAFT",review.items.stream().map(i->i.releaseId).toList()); }
++    public record PlanItem(MeasurementDefinition measurement,String datasetVersion,int participants,BigDecimal additionalCost,String existingState) {}
++    public record Plan(String token,Instant expiresAt,List<PlanItem> items,BigDecimal additionalCost,BigDecimal remainingBefore,BigDecimal remainingAfter) {}
++    public record Result(String token,String state,List<Long> releaseIds) {}
++}
+--- before/src/main/java/com/example/participant_privacy/source/JdbcPopulationSource.java
++++ after/src/main/java/com/example/participant_privacy/source/JdbcPopulationSource.java
+@@ -35,11 +35,28 @@
+     }
+ 
+     @Override
+-    public PopulationSnapshot load() {
+-        String selected=selections==null ? snapshotId : selections.findById(definition.id()).map(SourceSelection::getSnapshotId).orElse(snapshotId);
+-        return loadVersion("source:"+selected);
++    public PopulationSnapshot load() { return loadMeasurement(definition.id()); }
++
++    @Override
++    public PopulationSnapshot loadMeasurement(String measurement) {
++        String selected=selections==null ? null : selections.findById(measurement).map(SourceSelection::getSnapshotId).orElse(null);
++        if(selected==null && definition.id().equals(measurement)) selected=snapshotId;
++        if(selected==null) throw new IllegalStateException("Select a source snapshot for "+measurement+" first.");
++        var snapshot=loadVersion("source:"+selected);
++        if(!measurement.equals(snapshot.measurement())) throw new IllegalStateException("Snapshot measurement does not match the requested measurement.");
++        return snapshot;
+     }
+ 
++    @Override
++    public boolean participantExists(String id) {
++        try(Connection connection=source.getConnection()) {
++            connection.setReadOnly(true);
++            try(var statement=connection.prepareStatement("SELECT participant_id FROM synthetic_source.participants WHERE participant_id=?")) {
++                statement.setQueryTimeout(10);statement.setString(1,id);
++                try(var rows=statement.executeQuery()) { return rows.next(); }
++            }
++        } catch(SQLException ex) { throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,"Source participant registry is unavailable."); }
++    }
+     @Override
+     public java.util.List<SnapshotInfo> snapshots() {
+         var rows=new ArrayList<SnapshotInfo>();
+@@ -51,7 +68,7 @@
+                     while(result.next()) {
+                         String id=result.getString(1), measurement=result.getString(2);
+                         int count=result.getInt(3); boolean synthetic=result.getBoolean(4);
+-                        rows.add(new SnapshotInfo(id,measurement,count,synthetic,synthetic && definition.id().equals(measurement) && count>0));
++                        rows.add(new SnapshotInfo(id,measurement,count,synthetic,synthetic && measurement!=null && !measurement.isBlank() && measurement.length()<=64 && count>0));
+                     }
+                 }
+             }
+@@ -82,7 +99,7 @@
+                     }
+                     measurement = rows.getString("measurement_code");
+                     expectedCount = rows.getInt("expected_participant_count");
+-                    if (!definition.id().equals(measurement) || expectedCount <= 0) {
++                    if (measurement == null || measurement.isBlank() || expectedCount <= 0) {
+                         throw new IllegalStateException("Unsupported source measurement or population size.");
+                     }
+                 }
+--- before/src/main/java/com/example/participant_privacy/source/PopulationSource.java
++++ after/src/main/java/com/example/participant_privacy/source/PopulationSource.java
+@@ -3,6 +3,12 @@
+ /** Read-only boundary to adapt to the actual research database schema. */
+ public interface PopulationSource {
+     PopulationSnapshot load();
++    default boolean participantExists(String id) { return load().measurements().stream().anyMatch(row->row.participantId().equals(id)); }
++    default PopulationSnapshot loadMeasurement(String measurement) {
++        PopulationSnapshot snapshot=load();
++        if(!snapshot.measurement().equals(measurement)) throw new IllegalStateException("Select a snapshot for this measurement.");
++        return snapshot;
++    }
+     default PopulationSnapshot loadVersion(String version) {
+         PopulationSnapshot snapshot=load();
+         if(!snapshot.version().equals(version)) throw new IllegalStateException("Requested source snapshot is unavailable.");
+--- before/src/main/java/com/example/participant_privacy/source/SnapshotSelectionService.java
++++ after/src/main/java/com/example/participant_privacy/source/SnapshotSelectionService.java
+@@ -19,20 +19,26 @@
+         this.selections=selections;this.budgets=budgets;this.source=source;this.definition=definition;this.defaultSnapshot=defaultSnapshot;
+     }
+     @Transactional(readOnly=true)
+-    public String selectedVersion() { return "source:"+selections.findById(definition.id()).map(SourceSelection::getSnapshotId).orElse(defaultSnapshot); }
+-    public Validation validate(String id) {
++    public String selectedVersion() { return selectedVersion(definition.id()); }
++    @Transactional(readOnly=true) public String selectedVersion(String measurement) {
++        String id=selections.findById(measurement).map(SourceSelection::getSnapshotId).orElse(definition.id().equals(measurement)?defaultSnapshot:null);
++        return id==null?null:"source:"+id;
++    }
++    public Validation validate(String id) { return validate(id,definition.id()); }
++    public Validation validate(String id,String measurement) {
+         if(id==null || id.isBlank() || id.length()>64) throw new IllegalArgumentException("Choose a source snapshot.");
+         var snapshot=source.loadVersion("source:"+id);
+-        if(!definition.id().equals(snapshot.measurement())) throw new IllegalStateException("Snapshot measurement does not match the configured measurement.");
++        if(!measurement.equals(snapshot.measurement())) throw new IllegalStateException("Snapshot measurement does not match the configured measurement.");
+         return new Validation(id,snapshot.version(),snapshot.measurement(),snapshot.values().size(),"Valid synthetic snapshot: participant IDs, scores and declared count checked.");
+     }
+     @Transactional
+-    public Validation select(String id,String expectedVersion,String actor) {
++    public Validation select(String id,String expectedVersion,String actor) { return select(id,expectedVersion,actor,definition.id()); }
++    @Transactional public Validation select(String id,String expectedVersion,String actor,String measurement) {
+         budgets.lockBudget().orElseThrow(()->new IllegalStateException("Initialize the policy before selecting a snapshot."));
+-        if(expectedVersion==null || !selectedVersion().equals(expectedVersion)) throw new IllegalStateException("The selected snapshot changed. Refresh before selecting again.");
+-        var validated=validate(id); // Revalidate on selection, not just on the optional check button.
+-        var existing=selections.findById(definition.id());
+-        if(existing.isEmpty()) selections.save(new SourceSelection(definition.id(),id,actor));
++        if(!java.util.Objects.equals(selectedVersion(measurement),expectedVersion)) throw new IllegalStateException("The selected snapshot changed. Refresh before selecting again.");
++        var validated=validate(id,measurement); // Revalidate on selection, not just on the optional check button.
++        var existing=selections.findById(measurement);
++        if(existing.isEmpty()) selections.save(new SourceSelection(measurement,id,actor));
+         else if(!existing.get().getSnapshotId().equals(id)) existing.get().select(id,actor);
+         return validated;
+     }
+--- before/src/main/resources/db/migration/V6__multiple_measurement_workflow.sql
++++ after/src/main/resources/db/migration/V6__multiple_measurement_workflow.sql
+@@ -0,0 +1,23 @@
++CREATE TABLE measurement_visibility (
++ measurement VARCHAR(64) PRIMARY KEY,
++ visible BOOLEAN NOT NULL,
++ version BIGINT NOT NULL DEFAULT 0
++);
++CREATE TABLE release_review (
++ id VARCHAR(36) PRIMARY KEY,
++ actor VARCHAR(120) NOT NULL,
++ expires_at TIMESTAMP WITH TIME ZONE NOT NULL,
++ generated BOOLEAN NOT NULL DEFAULT FALSE,
++ published BOOLEAN NOT NULL DEFAULT FALSE,
++ version BIGINT NOT NULL DEFAULT 0
++);
++CREATE TABLE release_review_item (
++ review_id VARCHAR(36) NOT NULL REFERENCES release_review(id),
++ item_order INTEGER NOT NULL,
++ measurement VARCHAR(64) NOT NULL,
++ dataset_version VARCHAR(255) NOT NULL,
++ definition VARCHAR(4000) NOT NULL,
++ fingerprint VARCHAR(64) NOT NULL,
++ release_id BIGINT,
++ PRIMARY KEY(review_id,item_order)
++);
+--- before/src/test/java/com/example/participant_privacy/admin/AdminIntegrationTests.java
++++ after/src/test/java/com/example/participant_privacy/admin/AdminIntegrationTests.java
+@@ -31,10 +31,11 @@
+  static final String TEMP="Temporary-admin-test-891";
+  static final String PERMANENT="Permanent-admin-test-892";
+  @BeforeEach void setup() {
+-   jdbc.update("DELETE FROM measurement_revision"); jdbc.update("DELETE FROM privacy_release"); jdbc.update("DELETE FROM population_histogram");
++   jdbc.update("DELETE FROM source_selection"); jdbc.update("DELETE FROM measurement_revision"); jdbc.update("DELETE FROM release_review_item"); jdbc.update("DELETE FROM release_review"); jdbc.update("DELETE FROM measurement_visibility"); jdbc.update("DELETE FROM privacy_release"); jdbc.update("DELETE FROM population_histogram");
+    jdbc.update("DELETE FROM demo_population_summary"); jdbc.update("DELETE FROM privacy_budget"); jdbc.update("DELETE FROM app_user");
+    when(source.load()).thenReturn(new PopulationSnapshot("simulated-score","source:admin-test",java.util.List.of(
+       new PopulationSnapshot.Measurement("p1",25),new PopulationSnapshot.Measurement("p2",75))));
++   when(source.participantExists(anyString())).thenCallRealMethod();
+    accounts.createAdministrator("admin-test",TEMP);
+         when(source.loadVersion(anyString())).thenCallRealMethod();
+    var admin=users.findByUsername("admin-test").orElseThrow();admin.changePassword(passwords.encode(PERMANENT));users.save(admin);
+@@ -47,8 +48,8 @@
+  @Test void onlyPermanentAdministratorsCanAccessEveryOperation() throws Exception {
+    assertEquals(401,new Browser().get("/api/admin/overview").statusCode());
+    Browser participant=new Browser();participant.login("participant-test",PERMANENT);
+-   for(String path:java.util.List.of("overview","diagnostics","snapshots")) assertEquals(403,participant.get("/api/admin/"+path).statusCode());
+-   for(String path:java.util.List.of("snapshots/select","snapshots/validate","measurement","policy","releases/generate","releases/1/publish","releases/adopt-legacy"))
++   for(String path:java.util.List.of("overview","diagnostics","snapshots","measurements")) assertEquals(403,participant.get("/api/admin/"+path).statusCode());
++   for(String path:java.util.List.of("workflow/review","workflow/generate","workflow/publish","measurements/visibility","snapshots/select","snapshots/validate","measurement","policy","releases/generate","releases/1/publish","releases/adopt-legacy"))
+       assertEquals(403,post(participant,path,"{}").statusCode());
+    accounts.createAdministrator("temporary-admin",TEMP);
+    Browser temporary=new Browser();assertEquals(204,temporary.login("temporary-admin",TEMP).statusCode());
+@@ -202,6 +203,35 @@
+    assertEquals(401,b.get("/api/admin/accounts").statusCode());
+    assertEquals(401,post(b,"accounts","{\"username\":\"forbidden\",\"participantId\":\"p2\"}").statusCode());
+  }
++ @Test void twoMeasurementHttpWorkflowAndParticipantVisibility() throws Exception {
++   Browser b=admin();post(b,"policy","{\"totalEpsilon\":4,\"historicalEpsilon\":0}");
++   var second=new PopulationSnapshot("second-score","source:second-v1",java.util.List.of(new PopulationSnapshot.Measurement("p1",40),new PopulationSnapshot.Measurement("p2",60)));
++   when(source.snapshots()).thenReturn(java.util.List.of(new PopulationSource.SnapshotInfo("second-v1","second-score",2,true,true)));
++   when(source.loadMeasurement("second-score")).thenReturn(second);doReturn(second).when(source).loadVersion("source:second-v1");
++   String config="{\"expectedSignature\":\"\",\"measurement\":{\"id\":\"second-score\",\"label\":\"Second score\",\"units\":\"points\",\"lowerBound\":0,\"upperBound\":100,\"binBoundaries\":[0,50,100],\"meanEpsilon\":1,\"histogramEpsilon\":1}}";
++   assertEquals(200,post(b,"measurement",config).statusCode());
++   assertEquals(200,post(b,"snapshots/select","{\"measurement\":\"second-score\",\"id\":\"second-v1\",\"expectedVersion\":null}").statusCode());
++   String signature=new MeasurementDefinition("second-score","Second score","points",0,100,java.util.List.of(0.0,50.0,100.0),java.math.BigDecimal.ONE,java.math.BigDecimal.ONE).signature();
++   String visibility="{\"measurement\":\"second-score\",\"visible\":true,\"expectedSignature\":\""+signature+"\"}";
++   assertEquals(200,post(b,"measurements/visibility",visibility).statusCode());
++   Browser participant=new Browser();participant.login("participant-test",PERMANENT);
++   assertTrue(participant.get("/api/comparison/measurements").body().contains("second-score"));
++   var plan=post(b,"workflow/review","{\"measurements\":[\"simulated-score\",\"second-score\"]}");assertEquals(200,plan.statusCode(),plan.body());
++   assertFalse(plan.body().contains("fingerprint"));assertFalse(plan.body().contains("protectedMean"));
++   assertEquals(4,JsonPath.parse(plan.body()).read("$.additionalCost",Integer.class));
++   String token=JsonPath.parse(plan.body()).read("$.token",String.class);String request="{\"token\":\""+token+"\"}";
++   assertEquals(403,b.post("/api/admin/workflow/generate",request,false,"application/json").statusCode());
++   assertEquals(200,post(b,"workflow/generate",request).statusCode());assertEquals(200,post(b,"workflow/generate",request).statusCode());
++   assertEquals(503,participant.get("/api/comparison/me?measurement=second-score").statusCode());
++   assertEquals(200,post(b,"workflow/publish",request).statusCode());
++   var comparison=participant.get("/api/comparison/me?measurement=second-score");assertEquals(200,comparison.statusCode(),comparison.body());
++   assertEquals(40.0,JsonPath.parse(comparison.body()).read("$.participantScore",Double.class));
++   assertEquals(4,jdbc.queryForObject("SELECT spent_epsilon FROM privacy_budget",Integer.class));
++   assertEquals(200,post(b,"measurements/visibility",visibility.replace("true","false")).statusCode());
++   assertFalse(participant.get("/api/comparison/measurements").body().contains("second-score"));
++   assertEquals(404,participant.get("/api/comparison/me?measurement=second-score").statusCode());
++   assertEquals(2,jdbc.queryForObject("SELECT count(*) FROM privacy_release",Integer.class));
++ }
+     private class Browser {
+         final java.net.CookieManager cookies = new java.net.CookieManager(null, java.net.CookiePolicy.ACCEPT_ALL);
+         final HttpClient client = HttpClient.newBuilder().cookieHandler(cookies).build();
+--- before/src/test/java/com/example/participant_privacy/release/PostgresMigrationTests.java
++++ after/src/test/java/com/example/participant_privacy/release/PostgresMigrationTests.java
+@@ -16,7 +16,7 @@
+     @AfterEach void cleanDisposableSchema() { jdbc.execute("DROP SCHEMA public CASCADE");jdbc.execute("CREATE SCHEMA public"); }
+     @Test void freshMigrationIsRepeatableAndEnforcesConstraints() {
+         DatabaseMigration.migrate(db,false);DatabaseMigration.migrate(db,false);
+-        assertEquals(5,jdbc.queryForObject("SELECT count(*) FROM flyway_schema_history WHERE type='SQL' AND success",Integer.class));
++        assertEquals(6,jdbc.queryForObject("SELECT count(*) FROM flyway_schema_history WHERE type='SQL' AND success",Integer.class));
+         assertThrows(Exception.class,()->jdbc.update("INSERT INTO population_histogram VALUES (999,1,0,100,CURRENT_TIMESTAMP,'1','0,100')"));
+         jdbc.update("INSERT INTO app_user VALUES (1,'user','p1','hash',TRUE,TRUE,NULL,0,0,'PARTICIPANT')");
+         assertThrows(Exception.class,()->jdbc.update("INSERT INTO app_user VALUES (2,'user','p2','hash',TRUE,TRUE,NULL,0,0,'PARTICIPANT')"));
+@@ -29,6 +29,44 @@
+         assertThrows(Exception.class,()->jdbc.update("INSERT INTO app_user VALUES (3,'invalid',NULL,'hash',TRUE,TRUE,NULL,0,0,'PARTICIPANT')"));
+         assertThrows(Exception.class,()->jdbc.update("INSERT INTO app_user VALUES (4,'linked','p1','hash',TRUE,TRUE,NULL,0,0,'ADMIN')"));
+         assertThrows(Exception.class,()->jdbc.update("INSERT INTO app_user VALUES (5,'unknown',NULL,'hash',TRUE,TRUE,NULL,0,0,'SUPERADMIN')"));
++    }
++    @Test void syntheticResetRequiresConfirmationAndPreservesAccounts() throws Exception {
++        jdbc.execute("CREATE DATABASE participant_privacy_demo");
++        var demo=new DriverManagerDataSource(System.getenv("PP_TEST_URL").replace("/pp_test","/participant_privacy_demo"),"postgres","");
++        try {
++            DatabaseMigration.migrate(demo,false);
++            var target=new JdbcTemplate(demo);
++            target.update("INSERT INTO app_user VALUES (1,'admin',NULL,'hash',FALSE,TRUE,NULL,0,0,'ADMIN')");
++            target.update("INSERT INTO privacy_budget VALUES (1,6,0,0,CURRENT_TIMESTAMP,'operator')");
++            String script=java.nio.file.Files.readString(java.nio.file.Path.of("database/reset-synthetic-demo.sql")).replace("\uFEFF","");
++            try(var connection=demo.getConnection();var statement=connection.createStatement()) {
++                assertThrows(java.sql.SQLException.class,()->statement.execute(script));
++                statement.execute("ROLLBACK");
++                assertEquals(1,target.queryForObject("SELECT count(*) FROM privacy_budget",Integer.class));
++                statement.execute("SET participant_privacy.confirm_synthetic_reset='yes'");statement.execute(script);
++            }
++            assertEquals(0,target.queryForObject("SELECT count(*) FROM privacy_budget",Integer.class));
++            assertEquals(1,target.queryForObject("SELECT count(*) FROM app_user",Integer.class));
++            assertEquals(6,target.queryForObject("SELECT count(*) FROM flyway_schema_history WHERE type='SQL'",Integer.class));
++        } finally { jdbc.execute("DROP DATABASE participant_privacy_demo WITH (FORCE)"); }
++    }
++    @Test void syntheticExtensionAddsTwoMeasurementsWithoutOverwritingScores() throws Exception {
++        jdbc.execute("CREATE DATABASE participant_source_demo");
++        var demo=new DriverManagerDataSource(System.getenv("PP_TEST_URL").replace("/pp_test","/participant_source_demo"),"postgres","");
++        try {
++            var target=new JdbcTemplate(demo);
++            target.execute("CREATE SCHEMA synthetic_source");
++            target.execute("CREATE TABLE synthetic_source.dataset_snapshots(snapshot_id VARCHAR PRIMARY KEY,measurement_code VARCHAR,expected_participant_count INTEGER,synthetic BOOLEAN)");
++            target.execute("CREATE TABLE synthetic_source.participants(participant_id VARCHAR PRIMARY KEY)");
++            target.execute("CREATE TABLE synthetic_source.participant_measurements(snapshot_id VARCHAR,participant_id VARCHAR,measurement_value DOUBLE PRECISION,PRIMARY KEY(snapshot_id,participant_id))");
++            target.update("INSERT INTO synthetic_source.dataset_snapshots VALUES ('dummy-v1','simulated-score',500,TRUE)");
++            String script=java.nio.file.Files.readString(java.nio.file.Path.of("database/03-extend-synthetic-demo.sql")).replace("\uFEFF","");
++            target.execute(script);target.execute(script);
++            assertEquals(1000,target.queryForObject("SELECT count(*) FROM synthetic_source.participant_measurements",Integer.class));
++            target.update("UPDATE synthetic_source.participant_measurements SET measurement_value=99 WHERE snapshot_id='dummy-v2' AND participant_id='demo-003'");
++            target.execute(script);
++            assertEquals(99,target.queryForObject("SELECT measurement_value FROM synthetic_source.participant_measurements WHERE snapshot_id='dummy-v2' AND participant_id='demo-003'",Integer.class));
++        } finally { jdbc.execute("DROP DATABASE participant_source_demo WITH (FORCE)"); }
+     }
+     @Test void explicitAdoptionPreservesAccountResultsAndSpending() {
+         new ResourceDatabasePopulator(new ClassPathResource("db/migration/V1__application_schema.sql")).execute(db);
+--- before/src/test/java/com/example/participant_privacy/release/ReleaseWorkflowTests.java
++++ after/src/test/java/com/example/participant_privacy/release/ReleaseWorkflowTests.java
+@@ -30,6 +30,9 @@
+     @Autowired PopulationSummaryRepository summaries;
+     @Autowired PopulationHistogramRepository histograms;
+     @Autowired MeasurementDefinition definition;
++    @Autowired ReleaseReviewRepository reviews;
++    @Autowired ReleaseWorkflowService workflow;
++    @Autowired MeasurementVisibilityRepository visibility;
+     @Autowired MeasurementSettings measurementSettings;
+     @Autowired MeasurementRevisionRepository revisions;
+     @MockitoBean PopulationSource source;
+@@ -40,7 +43,7 @@
+                 List.of(new PopulationSnapshot.Measurement("p1", 25), new PopulationSnapshot.Measurement("p2", 75)));
+     }
+     @BeforeEach void resetDatabase() {
+-        revisions.deleteAll(); releases.deleteAll(); histograms.deleteAll(); summaries.deleteAll(); budgets.deleteAll();
++        reviews.deleteAll(); visibility.deleteAll(); revisions.deleteAll(); releases.deleteAll(); histograms.deleteAll(); summaries.deleteAll(); budgets.deleteAll();
+         reset(source, privacy);
+         when(source.load()).thenReturn(snapshot("v1"));
+         when(source.loadVersion(anyString())).thenCallRealMethod();
+@@ -65,6 +68,82 @@
+         assertEquals(0,new BigDecimal("2.75").compareTo(service.status().spent()));
+         assertEquals(definition.signature(),releases.findById(first).orElseThrow().getDefinition());
+     }
++    private MeasurementDefinition prepareTwoMeasurements() {
++        service.initialisePolicy("test");
++        var second=new MeasurementDefinition("second-score","Second demo","points",0,100,List.of(0.0,50.0,100.0),BigDecimal.ONE,BigDecimal.ONE);
++        when(source.snapshots()).thenReturn(List.of(new PopulationSource.SnapshotInfo("second-v1","second-score",2,true,true)));
++        measurementSettings.save("test","",second);
++        when(source.loadMeasurement("second-score")).thenReturn(new PopulationSnapshot("second-score","source:second-v1",
++                List.of(new PopulationSnapshot.Measurement("p1",40),new PopulationSnapshot.Measurement("p2",60))));
++        return second;
++    }
++    @Test void combinedReviewChargesOnceAndPublishesBothMeasurements() {
++        var second=prepareTwoMeasurements();
++        var plan=workflow.review("reviewer",List.of(definition.id(),second.id()));
++        assertEquals(4,plan.additionalCost().intValueExact());assertEquals(0,service.status().spent().signum());
++        var generated=workflow.generate("reviewer",plan.token());assertEquals(2,generated.releaseIds().size());
++        assertEquals(generated.releaseIds(),workflow.generate("reviewer",plan.token()).releaseIds());
++        assertEquals(4,service.status().spent().intValueExact());
++        assertTrue(releases.findAll().stream().noneMatch(PrivacyRelease::isPublished));
++        assertEquals("PUBLISHED",workflow.publish("reviewer",plan.token()).state());
++        assertTrue(releases.findAll().stream().allMatch(PrivacyRelease::isPublished));
++        assertEquals("PUBLISHED",workflow.publish("reviewer",plan.token()).state());
++        var retry=workflow.review("reviewer",List.of(definition.id(),second.id()));
++        assertEquals(0,retry.additionalCost().signum());
++        assertEquals(generated.releaseIds(),workflow.generate("reviewer",retry.token()).releaseIds());
++        var changed=new MeasurementDefinition(second.id(),"New label for future data",second.units(),second.lowerBound(),second.upperBound(),second.binBoundaries(),second.meanEpsilon(),second.histogramEpsilon());
++        measurementSettings.save("editor",second.signature(),changed);
++        var recovered=workflow.review("reviewer",List.of(second.id()));
++        assertEquals(second.label(),recovered.items().get(0).measurement().label());
++        assertEquals(0,recovered.additionalCost().signum());
++        workflow.generate("reviewer",recovered.token());workflow.publish("reviewer",recovered.token());
++        assertFalse(measurementSettings.visible(second.id()));
++        measurementSettings.setVisible(second.id(),true,changed.signature());assertTrue(measurementSettings.visible(second.id()));
++        assertEquals(4,service.status().spent().intValueExact());
++    }
++    @Test void failureInSecondMeasurementRollsBackEntireGenerationAndCanRetry() {
++        prepareTwoMeasurements();var plan=workflow.review("reviewer",List.of(definition.id(),"second-score"));
++        doThrow(new IllegalStateException("simulated second histogram failure")).when(privacy).privateHistogram(eq(List.of(40.0,60.0)),anyList(),anyDouble());
++        assertThrows(IllegalStateException.class,()->workflow.generate("reviewer",plan.token()));
++        assertEquals(0,releases.count());assertEquals(0,summaries.count());assertEquals(0,histograms.count());assertEquals(0,service.status().spent().signum());
++        reset(privacy);
++        assertEquals(2,workflow.generate("reviewer",plan.token()).releaseIds().size());
++        assertEquals(4,service.status().spent().intValueExact());
++    }
++    @Test void publicationIsAtomicAndReviewedSourceChangesAreRejected() {
++        prepareTwoMeasurements();var plan=workflow.review("reviewer",List.of(definition.id(),"second-score"));
++        var altered=new PopulationSnapshot("second-score","source:second-v1",List.of(new PopulationSnapshot.Measurement("p1",99),new PopulationSnapshot.Measurement("p2",60)));
++        when(source.loadMeasurement("second-score")).thenReturn(altered);
++        assertThrows(IllegalStateException.class,()->workflow.generate("reviewer",plan.token()));
++        verifyNoInteractions(privacy);assertEquals(0,service.status().spent().signum());
++        when(source.loadMeasurement("second-score")).thenReturn(new PopulationSnapshot("second-score","source:second-v1",List.of(new PopulationSnapshot.Measurement("p1",40),new PopulationSnapshot.Measurement("p2",60))));
++        workflow.generate("reviewer",plan.token());
++        when(source.loadMeasurement("second-score")).thenReturn(altered);
++        assertThrows(ResponseStatusException.class,()->workflow.publish("reviewer",plan.token()));
++        assertTrue(releases.findAll().stream().noneMatch(PrivacyRelease::isPublished));
++        assertEquals(4,service.status().spent().intValueExact());
++    }
++    @Test void sourceChangeBetweenPreflightAndSamplingIsRejectedAndRolledBack() {
++        prepareTwoMeasurements();var plan=workflow.review("reviewer",List.of(definition.id(),"second-score"));
++        var original=new PopulationSnapshot("second-score","source:second-v1",List.of(new PopulationSnapshot.Measurement("p1",40),new PopulationSnapshot.Measurement("p2",60)));
++        var changed=new PopulationSnapshot("second-score","source:second-v1",List.of(new PopulationSnapshot.Measurement("p1",41),new PopulationSnapshot.Measurement("p2",60)));
++        when(source.loadMeasurement("second-score")).thenReturn(original,changed);
++        assertThrows(IllegalStateException.class,()->workflow.generate("reviewer",plan.token()));
++        assertEquals(0,releases.count());assertEquals(0,service.status().spent().signum());
++    }
++    @Test void insufficientCombinedBudgetBlocksReviewWithoutSampling() {
++        prepareTwoMeasurements();service.generate("operator");when(source.load()).thenReturn(snapshot("v2"));clearInvocations(privacy);
++        assertThrows(IllegalStateException.class,()->workflow.review("reviewer",List.of(definition.id(),"second-score")));
++        verifyNoInteractions(privacy);assertEquals(2,service.status().spent().intValueExact());assertEquals(0,reviews.count());
++    }
++    @Test void reviewsRejectDuplicateMeasurementsWrongOwnerAndExpiredTokens() {
++        prepareTwoMeasurements();assertThrows(IllegalArgumentException.class,()->workflow.review("reviewer",List.of(definition.id(),definition.id())));
++        var plan=workflow.review("reviewer",List.of(definition.id()));
++        assertThrows(ResponseStatusException.class,()->workflow.generate("different-admin",plan.token()));
++        var record=reviews.findById(plan.token()).orElseThrow();record.expiresAt=java.time.Instant.now().minusSeconds(1);reviews.saveAndFlush(record);
++        assertThrows(IllegalStateException.class,()->workflow.generate("reviewer",plan.token()));
++        assertEquals(0,service.status().spent().signum());
++    }
+     @Test void startupCreatesNoPolicyOrStatisticsAndDraftIsNotReadable() {
+         assertEquals(0, summaries.count()); assertEquals(0, budgets.count());
+         assertThrows(IllegalStateException.class, () -> service.generate("test"));
+--- before/src/test/java/com/example/participant_privacy/source/SourceDatabaseIntegrationTests.java
++++ after/src/test/java/com/example/participant_privacy/source/SourceDatabaseIntegrationTests.java
+@@ -53,7 +53,7 @@
+     @Autowired ReleaseService releaseService;
+     @BeforeEach void preparePublishedDemo() {
+         appJdbc.update("DELETE FROM source_selection");
+-        appJdbc.update("DELETE FROM privacy_release");
++        appJdbc.update("DELETE FROM release_review_item"); appJdbc.update("DELETE FROM release_review"); appJdbc.update("DELETE FROM measurement_visibility"); appJdbc.update("DELETE FROM privacy_release");
+         appJdbc.update("DELETE FROM population_histogram");
+         appJdbc.update("DELETE FROM demo_population_summary");
+         appJdbc.update("DELETE FROM privacy_budget");
+--- before/frontend/src/admin.css
++++ after/frontend/src/admin.css
+@@ -42,3 +42,16 @@
+ .participant-accounts .admin-heading { flex-wrap:wrap; }
+ 
+ .admin-page select { display:block; width:100%; padding:12px; margin-top:8px; border:1px solid #b8cbbd; border-radius:6px; font:inherit; background:white; }
++.workflow-steps { display:flex; flex-wrap:wrap; gap:12px; list-style:none; padding:0; margin:24px 0; }
++.workflow-steps li { display:flex; gap:8px; align-items:center; color:#60766b; padding:8px 12px; background:#eef2ed; border-radius:8px; }
++.workflow-steps li.reached { background:#dbeadd; color:#214d3a; }
++.workflow-steps li[aria-current=step] { outline:2px solid #436e57; }
++.workflow-steps span { font-weight:700; }
++.measurement-management, .workflow-review { margin:24px 0; padding:24px; border:1px solid #cbd8cd; border-radius:10px; }
++.measurement-management header { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; }
++.measurement-management header span { font-size:12px; color:#5d7568; }
++.workflow-section p { margin:10px 0; }
++.workflow-review { background:#f0f6ef; border:2px solid #436e57; }
++.workflow-review > button { margin:12px 12px 0 0; }
++.workflow-error { padding:12px; background:#fff1df; border-radius:8px; color:#70431f; }
++.review-item { padding:12px 0; border-bottom:1px solid #d5dfd2; }
+--- before/frontend/src/AdminPanel.tsx
++++ after/frontend/src/AdminPanel.tsx
+@@ -1,107 +1,42 @@
+-import { SnapshotSelector } from "./SnapshotSelector";
+-import { ParticipantAccounts } from "./ParticipantAccounts";
+-import { useEffect, useState, type FormEvent } from 'react';
++import { useEffect, useRef, useState, type FormEvent } from 'react';
+ import { authPost } from './authApi';
++import { ParticipantAccounts } from './ParticipantAccounts';
++import { MeasurementWorkflow } from './MeasurementWorkflow';
+ import './admin.css';
+-import { MeasurementEditor, type Measurement } from './MeasurementEditor';
+-
+-type Release = { id: number; measurement: string; datasetVersion: string; state: string; cost: number; legacy: boolean; settings: string; generatedBy: string; generatedAt: string; publishedBy: string | null; publishedAt: string | null };
+-type Overview = {
+-  operator: string; datasetVersion: string; definitionSignature: string; releaseCost: number;
+-  measurement: Measurement;
+-  publishedComparison: { releaseId: number; datasetVersion: string; publishedAt: string } | null;
+-  defaults: { totalEpsilon: number; historicalEpsilon: number };
+-  budget: null | { total: number; spent: number; remaining: number; unaccountedSummaries: number; releases: Release[] };
+-};
+-type Diagnostics = { code: string; checks: string[]; nextAction: string };
+-
+-export function AdminPanel({ onSessionLost, onLogout }: { onSessionLost: () => void; onLogout: () => Promise<void> }) {
+-  const [data, setData] = useState<Overview | null>(null);
+-  const [diagnostics, setDiagnostics] = useState<Diagnostics | null>(null);
+-  const [error, setError] = useState('');
+-  const [notice, setNotice] = useState('');
+-  const [busy, setBusy] = useState(false);
+-  const [total, setTotal] = useState('');
+-  const [historical, setHistorical] = useState('');
+-  const [confirmed, setConfirmed] = useState(false);
+-  const [review, setReview] = useState<Overview | null>(null);
+-  const [reviewConfirmed, setReviewConfirmed] = useState(false);
+-
+-  async function check(response: Response) {
+-    if (response.status === 401 || response.status === 403) {
+-      onSessionLost();
+-      throw new Error('Administrator access is no longer available. Sign in again.');
+-    }
+-    if (!response.ok) {
+-      const body = await response.json().catch(() => ({}));
+-      throw new Error(typeof body.message === 'string' ? body.message : 'Request failed. Refresh and try again.');
+-    }
++type Release = { id:number; measurement:string; datasetVersion:string; state:string; cost:number; generatedBy:string; generatedAt:string; publishedBy:string|null; publishedAt:string|null };
++type Overview = { operator:string; defaults:{ totalEpsilon:number; historicalEpsilon:number }; budget:null|{ total:number; spent:number; remaining:number; unaccountedSummaries:number; releases:Release[] } };
++export function AdminPanel({ onSessionLost, onLogout }: { onSessionLost:()=>void; onLogout:()=>Promise<void> }) {
++  const [data,setData]=useState<Overview|null>(null);
++  const [error,setError]=useState(''); const [notice,setNotice]=useState(''); const [busy,setBusy]=useState(false);
++  const [total,setTotal]=useState('');const [historical,setHistorical]=useState('');const [confirmed,setConfirmed]=useState(false);
++  const inFlight=useRef(false);
++  async function check(response:Response) {
++    if(response.status===401 || response.status===403) { onSessionLost();throw new Error('Your administrator session ended.'); }
++    if(!response.ok) { const body=await response.json().catch(()=>({}));throw new Error(body.message || 'Unable to load administration. Check the server and try again.'); }
+     return response;
+   }
+   async function refresh() {
+-    const next: Overview = await (await check(await fetch('/api/admin/overview', { cache: 'no-store', credentials: 'same-origin' }))).json();
+-    setData(next); setReview(null); setReviewConfirmed(false);
+-    setTotal(String(next.defaults.totalEpsilon));
+-    setHistorical(String(next.defaults.historicalEpsilon));
++    const next:Overview=await (await check(await fetch('/api/admin/overview',{cache:'no-store',credentials:'same-origin'}))).json();
++    setData(next);setTotal(String(next.defaults.totalEpsilon));setHistorical(String(next.defaults.historicalEpsilon));
+   }
+-  useEffect(() => { void refresh().catch(cause => setError(String(cause.message))); }, []);
+-
+-  async function mutate(path: string, body: object, message: string) {
+-    setBusy(true); setError(''); setNotice('');
+-    try {
+-      await check(await authPost('/api/admin/' + path, body));
+-      setNotice(message); setConfirmed(false); setDiagnostics(null);
+-      await refresh();
+-      return true;
+-    } catch (cause) { setError(cause instanceof Error ? cause.message : 'Unable to connect.'); return false; }
+-    finally { setBusy(false); }
++  useEffect(()=>{ void refresh().catch(cause=>setError(cause.message)); },[]);
++  async function mutate(path:string,body:object,message:string) {
++    if(inFlight.current)return;inFlight.current=true;setBusy(true);setError('');
++    try { await check(await authPost('/api/admin/'+path,body));setNotice(message);setConfirmed(false);await refresh(); }
++    catch(cause){setError(cause instanceof Error?cause.message:'Unable to connect.');}
++    finally{inFlight.current=false;setBusy(false);}
+   }
+-  async function inspect() {
+-    setBusy(true); setError('');
+-    try {
+-      await refresh();
+-      setDiagnostics(await (await check(await fetch('/api/admin/diagnostics', { cache: 'no-store', credentials: 'same-origin' }))).json());
+-    } catch (cause) { setError(cause instanceof Error ? cause.message : 'Unable to connect.'); }
+-    finally { setBusy(false); }
+-  }
+-  function initialise(event: FormEvent) {
+-    event.preventDefault();
+-    if (!confirmed) return;
+-    void mutate('policy', { totalEpsilon: Number(total), historicalEpsilon: Number(historical) }, 'Privacy policy initialized. Its limit is now fixed.');
+-  }
+-  const current = data?.budget?.releases.find(r => r.measurement === data.measurement.id && r.datasetVersion === data.datasetVersion);
+-  return <main className="admin-page">
+-    <header className="admin-heading"><div><h1>Study administration</h1><p>Manage protected comparison releases.</p></div><button disabled={busy} onClick={() => void onLogout()}>Sign out</button></header>
++  function initialise(event:FormEvent){event.preventDefault();if(confirmed)void mutate('policy',{totalEpsilon:Number(total),historicalEpsilon:Number(historical)},'Policy initialized. The allowance is fixed.');}
++  const ready=!!data?.budget && !data.budget.unaccountedSummaries;
++  return <main className="admin-page"><header className="admin-heading"><div><h1>Study administration</h1><p>Manage participant access, measurements and protected releases.</p></div><button disabled={busy} onClick={()=>void onLogout()}>Sign out</button></header>
+     <p className="admin-demo">Synthetic data · Illustrative privacy policy, not approved for real participant data.</p>
+     {error && <p role="alert">{error}</p>}{notice && <p role="status">{notice}</p>}
+-    <button disabled={busy} onClick={() => void inspect()}>{busy ? 'Please wait…' : 'Refresh and check readiness'}</button>
+-    {diagnostics && <section><h2>Readiness: {diagnostics.code.replaceAll('_', ' ').toLowerCase()}</h2><ul>{diagnostics.checks.map((line, i) => <li key={i}>{line}</li>)}</ul><p>{diagnostics.nextAction}</p></section>}
+-    <ParticipantAccounts onSessionLost={onSessionLost} />
+-    {!data ? <p role="status">Loading administration…</p> : <>
+-      <section><h2>Privacy budget</h2>
+-        {data.budget ? <><div className="admin-budget"><p>Total allowance<strong>{data.budget.total} ε</strong></p><p>Spent<strong>{data.budget.spent} ε</strong></p><p>Remaining<strong>{data.budget.remaining} ε</strong></p></div><p>The allowance cannot be reset or increased here. Generation spends budget; publication reuses the saved release.</p></> :
+-          <form onSubmit={initialise}><p>Set the initial allowance once. Include earlier disclosures not represented by saved releases in historical spending.</p>
+-            <label>Total epsilon<input required type="number" min="0.000001" max="1000000" step="0.000001" value={total} onChange={e => setTotal(e.target.value)} /></label>
+-            <label>Historical epsilon<input required type="number" min="0" max={total} step="0.000001" value={historical} onChange={e => setHistorical(e.target.value)} /></label>
+-            <label className="admin-confirm"><input type="checkbox" checked={confirmed} onChange={e => setConfirmed(e.target.checked)} />I have reviewed this initial policy and understand the allowance will be fixed.</label>
+-            <button disabled={busy || !confirmed}>Initialize policy</button></form>}
+-      </section>
+-      <SnapshotSelector selected={data.datasetVersion} published={data.publishedComparison} disabled={busy || !data.budget} onSessionLost={onSessionLost} select={id => mutate('snapshots/select', { id, expectedVersion:data.datasetVersion }, 'Source snapshot selected for preparation. The published comparison is unchanged.')} />
+-      <section><h2>Configured measurement</h2><dl><dt>Name</dt><dd>{data.measurement.label} ({data.measurement.id})</dd><dt>Bounds</dt><dd>{data.measurement.lowerBound}–{data.measurement.upperBound} {data.measurement.units}</dd><dt>Histogram boundaries</dt><dd>{data.measurement.binBoundaries.join(', ')}</dd><dt>Epsilon</dt><dd>Mean: {data.measurement.meanEpsilon} · Whole histogram: {data.measurement.histogramEpsilon}</dd><dt>Selected snapshot</dt><dd>{data.datasetVersion}</dd></dl><p>The source measurement is set in server configuration. Choose its source snapshot above. Saved settings below apply only to future releases.</p><MeasurementEditor key={data.definitionSignature} measurement={data.measurement} signature={data.definitionSignature} disabled={busy || !data.budget} save={body => mutate("measurement", body, "Settings saved for future releases. Existing releases are unchanged.")} />{!data.budget && <p>Initialize the policy to enable editing.</p>}</section>
+-      <section><h2>Generate a release</h2><p>A new saved mean and histogram cost {data.releaseCost} ε together. A draft is not visible to participants until published.</p>
+-        {!data.budget ? <p>Initialize the policy first.</p> : data.budget.unaccountedSummaries > 0 ? <><p>{data.budget.unaccountedSummaries} saved summaries need to be recorded in the ledger before continuing. Their saved epsilon costs will be charged; no new noise is generated.</p><button disabled={busy} onClick={() => { if (window.confirm('Record all unaccounted saved releases and charge their saved epsilon costs? This does not refund earlier spending.')) void mutate('releases/adopt-legacy', {}, 'Existing releases recorded.'); }}>Record existing releases</button></> : current ? <p>This snapshot already has release #{current.id} ({current.state.toLowerCase()}). Its original settings and saved noise stay unchanged. Settings edits apply to future snapshots.</p> : <><p>Remaining after generation: {Number((data.budget.remaining - data.releaseCost).toFixed(6))} ε</p><button disabled={busy || data.budget.remaining < data.releaseCost} onClick={() => { setReview(data); setReviewConfirmed(false); }}>Review release</button>{data.budget.remaining < data.releaseCost && <p>Insufficient remaining budget.</p>}</>}
+-      </section>
+-      {review && <section className="release-review" aria-labelledby="release-review-title"><h2 id="release-review-title">Review before generating</h2><p>No results have been generated yet. This review does not spend privacy budget.</p><dl>
+-        <dt>Source snapshot</dt><dd>{review.datasetVersion}</dd><dt>Measurement</dt><dd>{review.measurement.label} ({review.measurement.id})</dd>
+-        <dt>Bounds and units</dt><dd>{review.measurement.lowerBound}–{review.measurement.upperBound} {review.measurement.units}</dd>
+-        <dt>Bin boundaries</dt><dd>{review.measurement.binBoundaries.join(', ')}</dd>
+-        <dt>Epsilon allocation</dt><dd>Mean {review.measurement.meanEpsilon} + whole histogram {review.measurement.histogramEpsilon} = {review.releaseCost} ε</dd>
+-        <dt>Budget remaining</dt><dd>{review.budget?.remaining} ε before; {Number(((review.budget?.remaining ?? 0) - review.releaseCost).toFixed(6))} ε after generation</dd>
+-      </dl><p>Budget availability is checked again when you confirm. Generation saves a draft and spends its cost. Publication is a separate step with no additional charge.</p>
+-      <label className="admin-confirm"><input type="checkbox" checked={reviewConfirmed} onChange={e => setReviewConfirmed(e.target.checked)} />I have reviewed the snapshot, settings and privacy cost.</label>
+-      <div className="admin-actions"><button disabled={busy || !reviewConfirmed} onClick={() => void mutate('releases/generate', { datasetVersion: review.datasetVersion, definitionSignature: review.definitionSignature }, 'Draft generated. It can now be published from release history.')}>Confirm and generate draft</button><button disabled={busy} onClick={() => setReview(null)}>Cancel</button></div></section>}
+-      <section><h2>Release history</h2>{!data.budget?.releases.length ? <p>No recorded releases.</p> : <div className="admin-table"><table><thead><tr><th>Release</th><th>Measurement / snapshot</th><th>State</th><th>Cost</th><th>Recorded activity</th><th>Action</th></tr></thead><tbody>{data.budget.releases.map(r => <tr key={r.id}><td>#{r.id}{r.legacy ? ' (legacy)' : ''}</td><td>{r.measurement}<br />{r.datasetVersion}</td><td>{r.state.toLowerCase()}</td><td>{r.cost} ε</td><td><p>Generated by {r.generatedBy}</p><time dateTime={r.generatedAt}>{new Date(r.generatedAt).toLocaleString()}</time>{r.publishedAt && <><p>Published by {r.publishedBy}</p><time dateTime={r.publishedAt}>{new Date(r.publishedAt).toLocaleString()}</time></>}</td><td>{r.state === 'DRAFT' && r.datasetVersion === data.datasetVersion && r.measurement === data.measurement.id ? <button disabled={busy || !!data.budget?.unaccountedSummaries} onClick={() => { if (window.confirm(`Publish release #${r.id} for participant comparisons? This uses the saved results and spends no additional budget.`)) void mutate(`releases/${r.id}/publish`, {}, `Release #${r.id} published.`); }}>Publish</button> : r.state === 'DRAFT' ? 'Requires its source snapshot' : data.publishedComparison?.releaseId === r.id ? 'Current comparison' : 'Previously published'}</td></tr>)}</tbody></table></div>}</section>
+-      <p>Signed in as {data.operator}. Release generation and publication are attributed to this account.</p>
+-    </>}
++    <button disabled={busy} onClick={()=>void refresh().catch(cause=>setError(cause.message))}>Refresh budget and history</button>
++    <ParticipantAccounts onSessionLost={onSessionLost}/>
++    {data ? <><section><h2>Shared privacy budget</h2>{data.budget ? <><div className="admin-budget"><p>Total<strong>{data.budget.total} ε</strong></p><p>Spent<strong>{data.budget.spent} ε</strong></p><p>Remaining<strong>{data.budget.remaining} ε</strong></p></div><p>Every measurement uses this shared allowance. Generation spends budget; publication and visibility changes do not.</p>
++      {data.budget.unaccountedSummaries>0 && <><p>{data.budget.unaccountedSummaries} existing summaries need ledger entries before generation.</p><button disabled={busy} onClick={()=>{if(window.confirm('Record existing releases and charge their saved epsilon costs?'))void mutate('releases/adopt-legacy',{},'Existing releases recorded.');}}>Record existing releases</button></>}
++    </>:<form onSubmit={initialise}><p>Set the initial allowance once. Historical spending covers prior disclosures not already represented by saved releases.</p><label>Total epsilon<input required type="number" min="0.000001" max="1000000" step="0.000001" value={total} onChange={e=>setTotal(e.target.value)}/></label><label>Historical epsilon<input required type="number" min="0" max={total} step="0.000001" value={historical} onChange={e=>setHistorical(e.target.value)}/></label><label className="admin-confirm"><input type="checkbox" checked={confirmed} onChange={e=>setConfirmed(e.target.checked)}/>I have reviewed this demo policy and its fixed allowance.</label><button disabled={busy || !confirmed}>Initialize policy</button></form>}</section>
++    <MeasurementWorkflow ready={ready && !busy} blockedReason={!data.budget?'Initialize the shared privacy policy above to begin.':data.budget.unaccountedSummaries?'Record the unaccounted existing releases above before continuing.':'Wait for the current administration operation to finish.'} onChanged={refresh} onSessionLost={onSessionLost}/>
++    <section><h2>Release history</h2>{!data.budget?.releases.length?<p>No generated releases yet.</p>:<div className="admin-table"><table><thead><tr><th>Release</th><th>Measurement / snapshot</th><th>State</th><th>Recorded cost</th><th>Activity</th></tr></thead><tbody>{data.budget.releases.map(r=><tr key={r.id}><td>#{r.id}</td><td>{r.measurement}<br/>{r.datasetVersion}</td><td>{r.state==='DRAFT'?'Generated draft':'Published (see current snapshot above)'}</td><td>{r.cost} ε</td><td>Generated by {r.generatedBy}<br/>{new Date(r.generatedAt).toLocaleString()}{r.publishedAt && <><br/>Published by {r.publishedBy}<br/>{new Date(r.publishedAt).toLocaleString()}</>}</td></tr>)}</tbody></table></div>}</section><p>Signed in as {data.operator}.</p></>:<p role="status">Loading administration…</p>}
+   </main>;
+ }
+--- before/frontend/src/main.tsx
++++ after/frontend/src/main.tsx
+@@ -56,12 +56,37 @@
+   );
+ }
+ 
++type MeasurementChoice = { id: string; label: string; published: boolean };
++function ParticipantDashboard(controls: { onSessionLost: () => void; onLogout: () => Promise<void> }) {
++  const [choices, setChoices] = useState<MeasurementChoice[] | null>(null);
++  const [selected, setSelected] = useState('');
++  const [error, setError] = useState('');
++  const [retry, setRetry] = useState(0);
++  useEffect(() => {
++    const controller=new AbortController(); let active=true;
++    const timeout=window.setTimeout(()=>controller.abort(),12000);
++    setError('');
++    void fetch('/api/comparison/measurements', { cache:'no-store', signal:controller.signal }).then(async response => {
++      if(response.status===401 || response.status===403) { if(active) controls.onSessionLost(); return; }
++      if(!response.ok) throw new Error('Unable to load measurements.');
++      const data: unknown=await response.json();
++      if(!Array.isArray(data) || !data.every(row => typeof row?.id==='string' && typeof row.label==='string' && typeof row.published==='boolean')) throw new Error('Unexpected measurement list.');
++      if(active) { setChoices(data); setSelected(data[0]?.id ?? ''); }
++    }).catch(()=>{ if(active) setError('Unable to load your measurements. Please try again.'); }).finally(()=>window.clearTimeout(timeout));
++    return ()=>{active=false;controller.abort();window.clearTimeout(timeout);};
++  },[retry]);
++  if(error || !choices || !choices.length) return <main className="participant-page"><div className="participant-topbar"><span className="study-brand">Participant insights</span><button onClick={()=>void controls.onLogout()}>Sign out</button></div><div className="loading-card"><p role={error?'alert':'status'}>{error || (choices ? 'No measurements are available yet. Please check again later.' : 'Loading your measurements…')}</p><button onClick={()=>setRetry(value=>value+1)}>Refresh</button></div></main>;
++  return <App key={selected} {...controls} measurement={selected} choices={choices} onChoose={setSelected} />;
++}
++
+ function App({
+   onSessionLost,
+   onLogout,
++  measurement, choices, onChoose,
+ }: {
+   onSessionLost: () => void;
+   onLogout: () => Promise<void>;
++  measurement: string; choices: MeasurementChoice[]; onChoose: (id:string) => void;
+ }) {
+   const [data, setData] = useState<Comparison | null>(null);
+   const [error, setError] = useState("");
+@@ -76,7 +101,7 @@
+     setError("");
+     async function load() {
+       try {
+-        const response = await fetch("/api/comparison/me", {
++        const response = await fetch(`/api/comparison/me?measurement=${encodeURIComponent(measurement)}`, {
+           signal: controller.signal,
+           cache: "no-store",
+         });
+@@ -149,6 +174,7 @@
+           </h1>
+         </div>
+       </header>
++      {choices.length>1 && <label className="measurement-picker">Measurement<select value={measurement} onChange={event=>onChoose(event.target.value)}>{choices.map(choice=><option key={choice.id} value={choice.id}>{choice.label}{choice.published?'':' · awaiting publication'}</option>)}</select></label>}
+       <div aria-live="polite" aria-busy={loading}>
+         {loading && (
+           <div className="loading-card" role="status">
+@@ -237,7 +263,7 @@
+         window.location.pathname.replace(/\/$/, "") === "/admin" ? (
+           <AdminPanel {...controls} />
+         ) : (
+-          <App {...controls} />
++          <ParticipantDashboard {...controls} />
+         )
+       }
+     </AuthGate>
+--- before/frontend/src/MeasurementWorkflow.tsx
++++ after/frontend/src/MeasurementWorkflow.tsx
+@@ -0,0 +1,88 @@
++import { useEffect, useRef, useState } from 'react';
++import { authPost } from './authApi';
++import { MeasurementEditor, type Measurement } from './MeasurementEditor';
++
++type Configured = { measurement: Measurement; signature: string; visible: boolean; selectedVersion: string | null; published: { releaseId: number; datasetVersion: string } | null };
++type Snapshot = { id: string; measurement: string; declaredParticipants: number; selectable: boolean; synthetic: boolean };
++type Catalog = { configured: Configured[]; snapshots: Snapshot[] };
++type Plan = { token: string; expiresAt: string; items: { measurement: Measurement; datasetVersion: string; participants: number; additionalCost: number; existingState: string }[]; additionalCost: number; remainingBefore: number; remainingAfter: number };
++type Result = { token: string; state: string; releaseIds: number[] };
++const epsilon = (n: number) => n.toLocaleString(undefined, { maximumFractionDigits: 6 });
++
++export function MeasurementWorkflow({ ready, blockedReason, onChanged, onSessionLost }: {
++  ready: boolean; blockedReason: string; onChanged: () => Promise<void>; onSessionLost: () => void;
++}) {
++  const [catalog, setCatalog] = useState<Catalog | null>(null);
++  const [included, setIncluded] = useState<string[]>([]);
++  const [pending, setPending] = useState<Record<string,string>>({});
++  const [addId, setAddId] = useState('');
++  const [plan, setPlan] = useState<Plan | null>(null);
++  const [result, setResult] = useState<Result | null>(null);
++  const [confirmed, setConfirmed] = useState(false);
++  const [publishConfirmed, setPublishConfirmed] = useState(false);
++  const [progress, setProgress] = useState('');
++  const [error, setError] = useState('');
++  const [notice, setNotice] = useState('');
++  const inFlight = useRef(false);
++  const busy = progress !== '';
++  async function check(response: Response) {
++    if(response.status === 401 || response.status === 403) { onSessionLost(); throw new Error('Administrator access ended. Sign in again.'); }
++    if(!response.ok) { const body = await response.json().catch(() => ({})); throw new Error(body.message || 'Unable to complete this step. Check the source connection, refresh, and try again.'); }
++    return response;
++  }
++  async function load() {
++    const next: Catalog = await (await check(await fetch('/api/admin/measurements', { cache:'no-store', credentials:'same-origin' }))).json();
++    setCatalog(next);
++    return next;
++  }
++  async function run(label: string, task: () => Promise<void>) {
++    if(inFlight.current) return false;
++    inFlight.current = true; setProgress(label); setError(''); setNotice('');
++    try { await task(); return true; }
++    catch(cause) { setError(cause instanceof Error ? cause.message : 'Connection failed. Retry this step; saved drafts are reused.'); return false; }
++    finally { inFlight.current = false; setProgress(''); }
++  }
++  useEffect(() => { void run('Loading measurements…', async () => { const next=await load(); setIncluded(next.configured.filter(row => row.visible).map(row => row.measurement.id)); }); }, []);
++  async function post(path: string, body: object) { return check(await authPost('/api/admin/' + path, body)); }
++  async function saveSettings(body: object) {
++    return run('Saving measurement settings…', async () => { await post('measurement', body); await load(); setAddId(''); setNotice('Settings saved. Existing release results are unchanged.'); await onChanged(); });
++  }
++  const locked = busy || plan !== null;
++  const candidates = [...new Set(catalog?.snapshots.filter(row => row.synthetic && row.selectable && !catalog.configured.some(c => c.measurement.id === row.measurement)).map(row => row.measurement) ?? [])];
++  const missing = included.filter(id => !catalog?.configured.find(row => row.measurement.id === id)?.selectedVersion);
++  const stage = result?.state === 'PUBLISHED' ? 5 : result ? 4 : plan ? 3 : busy && progress.startsWith('Validating') ? 2 : 1;
++  function startAgain() { setPlan(null); setResult(null); setConfirmed(false); setPublishConfirmed(false); setNotice('Start a new review. Previously generated drafts and spending remain saved.'); }
++  return <section className="workflow-section"><h2>Measurements and release workflow</h2>
++    <ol className="workflow-steps" aria-label="Release progress">{['Select data','Validate','Review','Generate','Publish'].map((label,index) => <li key={label} aria-current={stage === index+1 ? 'step' : undefined} className={stage >= index+1 ? 'reached' : ''}><span>{index+1}</span>{label}</li>)}</ol>
++    {error && <p role="alert" className="workflow-error">{error}</p>}{notice && <p role="status">{notice}</p>}{busy && <p role="status" aria-live="polite">{progress}</p>}
++    {!ready && <p className="workflow-error">{blockedReason}</p>}
++    <button disabled={busy || plan !== null} onClick={() => void run('Refreshing measurements…', async () => { await load(); await onChanged(); })}>Refresh measurements</button>
++    <p>Choose what participants can see separately from what you include in this release. Hiding a measurement does not erase its releases or refund privacy spending.</p>
++    {catalog?.configured.map(row => <article className="measurement-management" key={row.measurement.id}>
++      <header><h3>{row.measurement.label}</h3><span>{row.measurement.id}</span></header>
++      <p><strong>Saved settings:</strong> {row.measurement.lowerBound}–{row.measurement.upperBound} {row.measurement.units}; mean {epsilon(row.measurement.meanEpsilon)} ε + histogram {epsilon(row.measurement.histogramEpsilon)} ε.</p>
++      <p><strong>Currently published:</strong> {row.published ? `${row.published.datasetVersion} · release #${row.published.releaseId}` : 'No published comparison'}</p>
++      <label className="admin-confirm"><input type="checkbox" checked={row.visible} disabled={locked || !ready} onChange={e => { const visible=e.target.checked; void run('Updating participant visibility…', async () => { await post('measurements/visibility', { measurement:row.measurement.id, visible, expectedSignature:row.signature }); await load(); setNotice('Participant visibility updated. Participants see the change after reloading.'); }); }} />Show this measurement to participants (results require publication)</label>
++      <MeasurementEditor key={row.signature} measurement={row.measurement} signature={row.signature} disabled={locked || !ready} save={saveSettings} />
++      <label>Snapshot for preparation<select disabled={locked || !ready} value={pending[row.measurement.id] ?? row.selectedVersion?.replace(/^source:/, '') ?? ''} onChange={e => setPending(old => ({ ...old, [row.measurement.id]:e.target.value }))}>
++        <option value="">Choose a source snapshot</option>{catalog.snapshots.filter(s => s.measurement === row.measurement.id).map(s => <option key={s.id} value={s.id} disabled={!s.selectable}>{s.id} · declared count {s.declaredParticipants}{!s.selectable ? ' · unavailable' : ''}</option>)}
++      </select></label>
++      <button disabled={locked || !ready || !pending[row.measurement.id]} onClick={() => void run('Validating and selecting snapshot…', async () => { await post('snapshots/select', { measurement:row.measurement.id, id:pending[row.measurement.id], expectedVersion:row.selectedVersion }); await load(); setPending(old => { const next={...old}; delete next[row.measurement.id]; return next; }); setNotice('Snapshot selected for preparation. The published comparison is unchanged.'); await onChanged(); })}>Use snapshot</button>
++      <p>Selected: {row.selectedVersion ?? 'None — choose a snapshot above'}</p>
++      <label className="admin-confirm"><input type="checkbox" checked={included.includes(row.measurement.id)} disabled={locked} onChange={e => setIncluded(old => e.target.checked ? [...old,row.measurement.id] : old.filter(id => id !== row.measurement.id))} />Include in the next release review</label>
++    </article>)}
++    {candidates.length>0 && <div className="measurement-management"><h3>Configure another source measurement</h3><p>These starting values are illustrative demo settings. Review all fields before saving; they are not inferred from participant data.</p><select aria-label="Measurement to configure" value={addId} disabled={locked || !ready} onChange={e => setAddId(e.target.value)}><option value="">Choose a measurement</option>{candidates.map(id => <option key={id}>{id}</option>)}</select>
++      {addId && <MeasurementEditor key={addId} measurement={{ id:addId, label:addId, units:'demo points', lowerBound:0, upperBound:100, binBoundaries:[0,20,40,60,80,100], meanEpsilon:1, histogramEpsilon:1 }} signature="" disabled={locked || !ready} save={saveSettings} />}
++    </div>}
++    {!plan && <div className="workflow-review"><h3>Validate selected data</h3><p>Validation checks every included snapshot and prepares an itemized privacy-cost review. It spends no epsilon.</p>{included.length===0 && <p>Select at least one measurement to continue.</p>}{missing.length>0 && <p>Choose a preparation snapshot for: {missing.join(', ')}.</p>}<button disabled={busy || !ready || !included.length || missing.length>0} onClick={() => void run(`Validating ${included.length} source snapshot(s)…`, async () => { const next: Plan = await (await post('workflow/review', { measurements:included })).json(); setPlan(next); setConfirmed(false); })}>Validate and review cost</button></div>}
++    {plan && <div className="workflow-review"><h3>{result ? 'Reviewed release' : 'Review settings and combined cost'}</h3>
++      {plan.items.map(item => <div key={item.measurement.id} className="review-item"><h4>{item.measurement.label}</h4><p>{item.datasetVersion} · {item.participants} participants</p><p>Bounds: {item.measurement.lowerBound}–{item.measurement.upperBound} {item.measurement.units}. Bins: {item.measurement.binBoundaries.join(', ')}.</p><p>Mean: {epsilon(item.measurement.meanEpsilon)} ε; whole histogram: {epsilon(item.measurement.histogramEpsilon)} ε.</p><p>{item.existingState === 'NEW' ? 'New draft' : `Reuse existing ${item.existingState.toLowerCase()}`} · additional charge: {epsilon(item.additionalCost)} ε</p></div>)}
++      <p><strong>Combined additional cost: {epsilon(plan.additionalCost)} ε</strong></p><p>At review time, remaining: {epsilon(plan.remainingBefore)} ε before → {epsilon(plan.remainingAfter)} ε after. Availability is rechecked when generating.</p>
++      {!result && <><p>Review expires {new Date(plan.expiresAt).toLocaleString()}. No noisy results have been generated by this review.</p><label className="admin-confirm"><input type="checkbox" checked={confirmed} disabled={busy} onChange={e => setConfirmed(e.target.checked)} />I have reviewed every snapshot, measurement setting and the combined cost.</label><button disabled={busy || !confirmed} onClick={() => void run('Generating and saving all reviewed drafts…', async () => { setResult(await (await post('workflow/generate', { token:plan.token })).json()); await onChanged(); await load(); })}>Generate reviewed drafts</button></>}
++      {result && <p><strong>{result.state === 'PUBLISHED' ? 'Published' : 'Generated drafts'}:</strong> {result.releaseIds.map(id => `#${id}`).join(', ')}</p>}
++      {result?.state === 'DRAFT' && <><p>New drafts are saved, but participants still see previously published results. Publishing spends no additional epsilon.</p><label className="admin-confirm"><input type="checkbox" disabled={busy} checked={publishConfirmed} onChange={e => setPublishConfirmed(e.target.checked)} />Publish these reviewed releases for participant comparisons.</label><button disabled={busy || !publishConfirmed} onClick={() => void run('Publishing all reviewed releases…', async () => { setResult(await (await post('workflow/publish', { token:plan.token })).json()); await onChanged(); await load(); setNotice('Publication completed. Enabled measurements are available to participants.'); })}>Publish reviewed releases</button></>}
++      <button disabled={busy} onClick={startAgain}>{result ? 'Start another review' : 'Back to selection'}</button>
++      <p>If this page is reloaded, review the same snapshots again to recover their saved drafts without another charge. Never rename unchanged source data just to obtain new noise.</p>
++    </div>}
++  </section>;
++}
+--- before/frontend/src/ParticipantAccounts.tsx
++++ after/frontend/src/ParticipantAccounts.tsx
+@@ -83,7 +83,7 @@
+     <form onSubmit={create} className="account-create"><h3>Create participant account</h3><div className="admin-fields">
+       <label>Login username<input required pattern="[a-zA-Z0-9._\-]{3,64}" maxLength={64} autoComplete="off" value={username} onChange={e => { setUsername(e.target.value); setMappingConfirmed(false); }} /></label>
+       <label>Source participant ID<input required maxLength={64} autoComplete="off" value={participantId} onChange={e => { setParticipantId(e.target.value); setMappingConfirmed(false); }} /></label>
+-    </div><p>The ID must exist in the selected source snapshot and must not already be linked to an account. Usernames use 3–64 letters, numbers, dots, underscores or hyphens.</p>
++    </div><p>The ID must exist in the source participant registry and must not already be linked to an account. Usernames use 3–64 letters, numbers, dots, underscores or hyphens.</p>
+     <label className="admin-confirm"><input type="checkbox" checked={mappingConfirmed} onChange={e => setMappingConfirmed(e.target.checked)} />I have verified that this login belongs to this participant ID.</label>
+     <button disabled={busy || !mappingConfirmed || issued !== null}>Create and issue temporary password</button></form>
+     <form className="account-search" onSubmit={event => { event.preventDefault(); setError(''); if(query.trim() === search && page === 0) void refresh(); else { setSearch(query.trim()); setPage(0); } }}><label>Find by username<input maxLength={64} value={query} onChange={e => setQuery(e.target.value)} /></label><button disabled={busy}>Search</button><button type="button" disabled={busy} onClick={() => void refresh()}>Refresh accounts</button></form>
+--- before/frontend/src/styles.css
++++ after/frontend/src/styles.css
+@@ -99,3 +99,6 @@
+   .auth-page { padding-top:36px; }
+   .auth-card { padding:28px 24px; }
+ }
++
++.measurement-picker { display:block; margin:0 0 24px; color:#526a5f; font-size:14px; }
++.measurement-picker select { display:block; margin-top:8px; max-width:100%; min-width:240px; padding:12px; border:1px solid #cbd7ce; border-radius:8px; background:white; color:#203c37; font:inherit; }
